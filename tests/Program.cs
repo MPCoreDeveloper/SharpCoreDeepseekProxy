@@ -162,6 +162,25 @@ void TestAnthropicRestoreAndNoForgedThinking()
     Assert(anthropicRequest["messages"]![0]!["content"]![0]!["signature"]!.GetValue<string>() == "signed",
         "Anthropic thinking and its signature should be restored.");
 
+    var incompleteThinkingRequest = JsonNode.Parse("""
+    {
+      "tools": [{ "name": "lookup" }],
+      "messages": [{
+        "role": "assistant",
+        "content": [
+          { "type": "thinking", "thinking": "", "signature": "" },
+          { "type": "tool_use", "id": "toolu-1", "name": "lookup", "input": {} }
+        ]
+      }]
+    }
+    """)!;
+    var incompleteResult = cache.Restore(incompleteThinkingRequest, "session-anthropic", ReasoningProtocol.Anthropic);
+    var repairedContent = incompleteThinkingRequest["messages"]![0]!["content"]!.AsArray();
+    Assert(incompleteResult.Restored == 1 && repairedContent.Count == 2 &&
+           repairedContent[0]!["thinking"]!.GetValue<string>() == "Look this up." &&
+           repairedContent[0]!["signature"]!.GetValue<string>() == "signed",
+        "An incomplete Anthropic thinking block should be replaced with its cached signed block.");
+
     var missingThinkingRequest = JsonNode.Parse("""
     {
       "tools": [{ "name": "lookup" }],
