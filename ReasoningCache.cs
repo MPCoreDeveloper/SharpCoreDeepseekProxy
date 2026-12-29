@@ -90,7 +90,7 @@ public sealed class ReasoningCache : IDisposable
                 if (protocol == ReasoningProtocol.Anthropic)
                 {
                     if (message["content"] is not JsonArray content) restoredThisMessage = false;
-                    else if (content.Any(IsThinkingBlock)) continue;
+                    else if (HasCompleteThinkingContent(content)) continue;
                     else restoredThisMessage = RestoreAnthropic(state, message, content);
                 }
                 else
@@ -496,7 +496,8 @@ public sealed class ReasoningCache : IDisposable
         if (thinking is null) return false;
         var restored = new JsonArray();
         foreach (var block in thinking) restored.Add(block?.DeepClone());
-        foreach (var block in content) restored.Add(block?.DeepClone());
+        foreach (var block in content.Where(block => !IsThinkingBlock(block)))
+            restored.Add(block?.DeepClone());
         message["content"] = restored;
         return true;
     }
@@ -568,6 +569,24 @@ public sealed class ReasoningCache : IDisposable
     {
         var type = block is JsonObject obj ? GetString(obj["type"]) : null;
         return type is "thinking" or "redacted_thinking";
+    }
+
+    private static bool HasCompleteThinkingContent(JsonArray content)
+    {
+        var thinkingBlocks = content.Where(IsThinkingBlock).ToArray();
+        return thinkingBlocks.Length > 0 && thinkingBlocks.All(IsCompleteThinkingBlock);
+    }
+
+    private static bool IsCompleteThinkingBlock(JsonNode? block)
+    {
+        if (block is not JsonObject obj) return false;
+        return GetString(obj["type"]) switch
+        {
+            "thinking" => !string.IsNullOrEmpty(GetString(obj["thinking"])) &&
+                          !string.IsNullOrEmpty(GetString(obj["signature"])),
+            "redacted_thinking" => !string.IsNullOrEmpty(GetString(obj["data"])),
+            _ => false
+        };
     }
 
     private static string OpenAiFingerprint(JsonObject message)
