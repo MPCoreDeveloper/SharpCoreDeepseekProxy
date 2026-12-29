@@ -487,6 +487,7 @@ public sealed class ReasoningCache : IDisposable
     private bool CaptureAnthropicContentCore(SessionState state, JsonArray content)
     {
         var thinking = new JsonArray(content.Where(IsThinkingBlock)
+            .Where(IsCompleteThinkingBlock)
             .Select(block => block?.DeepClone()).ToArray());
         if (thinking.Count == 0) return false;
         var payload = thinking.ToJsonString();
@@ -528,7 +529,7 @@ public sealed class ReasoningCache : IDisposable
         {
             return false;
         }
-        if (thinking is null) return false;
+        if (thinking is null || !HasCompleteThinkingContent(thinking)) return false;
         var currentThinking = new JsonArray(content.Where(IsThinkingBlock)
             .Select(block => block?.DeepClone()).ToArray());
         if (CanonicalJson.Serialize(currentThinking) == CanonicalJson.Serialize(thinking))
@@ -572,6 +573,12 @@ public sealed class ReasoningCache : IDisposable
                 if (ambiguous.Contains(toolIdHash)) continue;
                 var payload = Resolve(state, entryId);
                 if (payload is null)
+                {
+                    ambiguous.Add(toolIdHash);
+                    index.Remove(toolIdHash);
+                    continue;
+                }
+                if (!IsCompleteAnthropicPayload(payload))
                 {
                     ambiguous.Add(toolIdHash);
                     index.Remove(toolIdHash);
@@ -693,6 +700,19 @@ public sealed class ReasoningCache : IDisposable
             "redacted_thinking" => !string.IsNullOrEmpty(GetString(obj["data"])),
             _ => false
         };
+    }
+
+    private static bool IsCompleteAnthropicPayload(string serialized)
+    {
+        try
+        {
+            return JsonNode.Parse(serialized) is JsonArray thinking &&
+                   HasCompleteThinkingContent(thinking);
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
     }
 
     private static string OpenAiFingerprint(JsonObject message)

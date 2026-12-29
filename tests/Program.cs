@@ -252,6 +252,28 @@ void TestAnthropicRestoreAndNoForgedThinking()
     Assert(partialRestore.Restored == 1 && partialRestore.CacheMisses == 0 &&
            partiallyChangedRequest["messages"]![0]!["content"]![0]!["signature"]!.GetValue<string>() == "sig-partial",
         "An unchanged text block should restore thinking when another block has changed.");
+
+    using var incompleteCache = CreateCache();
+    incompleteCache.CaptureAnthropicContent(new JsonArray(
+        JsonNode.Parse("""{"type":"thinking","thinking":"Partial reasoning.","signature":""}"""),
+        JsonNode.Parse("""{"type":"tool_use","id":"toolu-incomplete","name":"lookup","input":{}}""")),
+        "incomplete-session");
+    var incompleteCacheRequest = JsonNode.Parse("""
+    {
+      "tools": [{ "name": "lookup" }],
+      "messages": [{
+        "role": "assistant",
+        "content": [
+          { "type": "thinking", "thinking": "", "signature": "" },
+          { "type": "tool_use", "id": "toolu-incomplete", "name": "lookup", "input": {} }
+        ]
+      }]
+    }
+    """)!;
+    var incompleteCacheResult = incompleteCache.Restore(
+        incompleteCacheRequest, "incomplete-session", ReasoningProtocol.Anthropic);
+    Assert(incompleteCacheResult.Restored == 0 && incompleteCacheResult.CacheMisses == 1,
+        "Incomplete Anthropic thinking blocks must not be cached or replayed.");
 }
 
 void TestAnthropicRecoveryAfterCompaction()
