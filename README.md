@@ -107,9 +107,11 @@ Anthropic format). Use a DeepSeek model supported by your account, such as
 
 Clients can send `X-Conversation-Id` with a stable value for each conversation.
 When the header is absent, the proxy derives a session from the first user
-message plus the optional `metadata.user_id` or `user` field. Set the header
-when a client compacts or trims conversation history, so earlier turns stay in
-the same session.
+message plus the optional `metadata.user_id` or `user` field. If compaction or
+trimming changes that identity, Anthropic thinking can still be recovered when
+the prior tool-use ID uniquely identifies one cached turn; ambiguous matches
+are left unchanged. A stable header remains the preferred way to keep all
+conversation state in one session.
 
 ## Configuration
 
@@ -166,10 +168,11 @@ Retention is conversation-aware:
 - SharpCoreDB is compacted (VACUUM) after deletions so disk space is reclaimed.
 
 Lookup within a session tries tool-call IDs, complete message fingerprints, and
-hashes of individual text blocks. When a request with tools has a cache miss,
-the proxy logs a warning and leaves the message unchanged so DeepSeek can try to
-recover it from tool-call IDs. It does not inject an empty Anthropic `thinking`
-block.
+hashes of individual text blocks. If an Anthropic session identity changed, the
+proxy can recover a turn by a tool-use ID only when that ID maps to one cached
+session; duplicate or ambiguous IDs are never used across sessions. When a
+request with tools still has a cache miss, the proxy logs a warning and leaves
+the message unchanged. It does not inject an empty Anthropic `thinking` block.
 
 SharpCoreDB uses a single-process database file. Run one proxy instance per
 database file; do not start multiple replicas against the same data volume.

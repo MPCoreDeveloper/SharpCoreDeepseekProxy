@@ -31,6 +31,7 @@ try
 {
     await TestOpenAiRestoreAndIsolation();
     TestAnthropicRestoreAndNoForgedThinking();
+    TestAnthropicRecoveryAfterCompaction();
     TestStreamingCaptures();
     TestPersistenceAcrossReopen();
     TestWholeSessionEvictionPreservesActiveConversation();
@@ -38,6 +39,7 @@ try
     TestWrongPasswordQuarantine();
     TestSessionIdentity();
     await TestProxyEndToEndAsync();
+    await TestAnthropicProxyEndToEndAsync();
     Console.WriteLine("All reasoning proxy tests passed.");
 }
 finally
@@ -181,6 +183,24 @@ void TestAnthropicRestoreAndNoForgedThinking()
            repairedContent[0]!["signature"]!.GetValue<string>() == "signed",
         "An incomplete Anthropic thinking block should be replaced with its cached signed block.");
 
+    var changedThinkingRequest = JsonNode.Parse("""
+    {
+      "tools": [{ "name": "lookup" }],
+      "messages": [{
+        "role": "assistant",
+        "content": [
+          { "type": "thinking", "thinking": "modified by client", "signature": "not-the-original-signature" },
+          { "type": "tool_use", "id": "toolu-1", "name": "lookup", "input": {} }
+        ]
+      }]
+    }
+    """)!;
+    var changedResult = cache.Restore(changedThinkingRequest, "session-anthropic", ReasoningProtocol.Anthropic);
+    Assert(changedResult.Restored == 1 &&
+           changedThinkingRequest["messages"]![0]!["content"]![0]!["thinking"]!.GetValue<string>() == "Look this up." &&
+           changedThinkingRequest["messages"]![0]!["content"]![0]!["signature"]!.GetValue<string>() == "signed",
+        "A complete-looking but changed thinking block should be replaced by its cached signed block.");
+
     var missingThinkingRequest = JsonNode.Parse("""
     {
       "tools": [{ "name": "lookup" }],
@@ -232,6 +252,61 @@ void TestAnthropicRestoreAndNoForgedThinking()
     Assert(partialRestore.Restored == 1 && partialRestore.CacheMisses == 0 &&
            partiallyChangedRequest["messages"]![0]!["content"]![0]!["signature"]!.GetValue<string>() == "sig-partial",
         "An unchanged text block should restore thinking when another block has changed.");
+}
+
+void TestAnthropicRecoveryAfterCompaction()
+{
+    using var cache = CreateCache();
+    cache.CaptureAnthropicContent(new JsonArray(
+        JsonNode.Parse("""{"type":"thinking","thinking":"Saved reasoning.","signature":"saved-signature"}"""),
+        JsonNode.Parse("""{"type":"tool_use","id":"toolu-before-compaction","name":"lookup","input":{}}""")),
+        "before-compaction");
+
+    var compactedRequest = JsonNode.Parse("""
+    {
+      "tools": [{ "name": "lookup" }],
+      "messages": [{
+        "role": "assistant",
+        "content": [
+          { "type": "thinking", "thinking": "", "signature": "" },
+          { "type": "tool_use", "id": "toolu-before-compaction", "name": "lookup", "input": {} }
+        ]
+      }]
+    }
+    """)!;
+    var result = cache.Restore(compactedRequest, "after-compaction", ReasoningProtocol.Anthropic);
+    Assert(result.Restored == 1 &&
+           compactedRequest["messages"]![0]!["content"]![0]!["thinking"]!.GetValue<string>() == "Saved reasoning." &&
+           compactedRequest["messages"]![0]!["content"]![0]!["signature"]!.GetValue<string>() == "saved-signature",
+        "A unique tool-use ID should recover Anthropic thinking after the derived conversation identity changes.");
+
+    var repeatRequest = compactedRequest.DeepClone();
+    var repeatResult = cache.Restore(repeatRequest, "after-compaction", ReasoningProtocol.Anthropic);
+    Assert(repeatResult.Restored == 0,
+        "Recovered Anthropic reasoning should be imported into the new session for later requests.");
+
+    using var ambiguousCache = CreateCache();
+    ambiguousCache.CaptureAnthropicContent(new JsonArray(
+        JsonNode.Parse("""{"type":"thinking","thinking":"Reasoning A.","signature":"signature-a"}"""),
+        JsonNode.Parse("""{"type":"tool_use","id":"reused-tool-id","name":"lookup","input":{}}""")),
+        "conversation-a");
+    ambiguousCache.CaptureAnthropicContent(new JsonArray(
+        JsonNode.Parse("""{"type":"thinking","thinking":"Reasoning B.","signature":"signature-b"}"""),
+        JsonNode.Parse("""{"type":"tool_use","id":"reused-tool-id","name":"lookup","input":{}}""")),
+        "conversation-b");
+    var ambiguousRequest = JsonNode.Parse("""
+    {
+      "tools": [{ "name": "lookup" }],
+      "messages": [{
+        "role": "assistant",
+        "content": [{ "type": "tool_use", "id": "reused-tool-id", "name": "lookup", "input": {} }]
+      }]
+    }
+    """)!;
+    var ambiguousResult = ambiguousCache.Restore(ambiguousRequest, "conversation-c", ReasoningProtocol.Anthropic);
+    Assert(ambiguousResult.Restored == 0 && ambiguousResult.CacheMisses == 1 &&
+           ambiguousRequest["messages"]![0]!["content"]!.AsArray().Count == 1,
+        "A tool-use ID present in multiple sessions must not be used for cross-session recovery.");
 }
 
 void TestStreamingCaptures()
@@ -585,6 +660,47 @@ async Task TestProxyEndToEndAsync()
     var forwardedSecond = JsonNode.Parse(handler.Requests[1].Body)!;
     Assert(forwardedSecond["messages"]![1]!["reasoning_content"]!.GetValue<string>() == "Need to search.",
         "The proxy should restore captured reasoning into the follow-up request sent upstream.");
+}
+
+async Task TestAnthropicProxyEndToEndAsync()
+{
+    using var cache = CreateCache();
+    var responses = new Queue<string>([
+        """
+        {"id":"msg-1","content":[{"type":"thinking","thinking":"Original reasoning.","signature":"valid-signature"},{"type":"tool_use","id":"toolu-proxy","name":"lookup","input":{}}]}
+        """,
+        """
+        {"id":"msg-2","content":[{"type":"text","text":"Done."}]}
+        """
+    ]);
+    var handler = new RecordingHandler(() => new HttpResponseMessage(HttpStatusCode.OK)
+    {
+        Content = new StringContent(responses.Dequeue(), Encoding.UTF8, "application/json")
+    });
+    var factory = new StubHttpClientFactory(handler);
+    var configuration = new ConfigurationBuilder()
+        .AddInMemoryCollection(new Dictionary<string, string?> { ["DEEPSEEK_API_KEY"] = "test-key" })
+        .Build();
+    var proxy = new ProxyService(factory, cache, configuration, NullLogger<ProxyService>.Instance);
+
+    var firstBody = """
+    {"model":"deepseek-v4-pro","max_tokens":1000,"thinking":{"type":"enabled","budget_tokens":1024},"tools":[{"name":"lookup","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"Find the answer."}]}
+    """;
+    await SendAsync(proxy, "/anthropic/v1/messages", firstBody);
+
+    var followUpBody = """
+    {"model":"deepseek-v4-pro","max_tokens":1000,"thinking":{"type":"enabled","budget_tokens":1024},"tools":[{"name":"lookup","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"Summary after context compaction: Find the answer."},{"role":"assistant","content":[{"type":"thinking","thinking":"modified by client","signature":"invalid-signature"},{"type":"tool_use","id":"toolu-proxy","name":"lookup","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu-proxy","content":"Found it."}]}]}
+    """;
+    var followUp = await SendAsync(proxy, "/anthropic/v1/messages", followUpBody);
+    Assert(followUp.Status == 200,
+        "Anthropic follow-up requests should remain successful after the proxy restores cached thinking.");
+    var forwarded = JsonNode.Parse(handler.Requests[1].Body)!;
+    Assert(forwarded["messages"]![1]!["content"]![0]!["thinking"]!.GetValue<string>() == "Original reasoning." &&
+           forwarded["messages"]![1]!["content"]![0]!["signature"]!.GetValue<string>() == "valid-signature",
+        "The Anthropic endpoint should forward the original cached thinking and signature.");
+    Assert(handler.Requests[1].Uri == new Uri("https://api.deepseek.com/anthropic/v1/messages") &&
+           handler.Requests[1].ApiKey == "test-key",
+        "Anthropic requests should use the Anthropic endpoint and the configured API key.");
 }
 
 async Task<(int Status, string Body)> SendAsync(ProxyService proxy, string path, string json)

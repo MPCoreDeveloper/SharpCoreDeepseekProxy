@@ -13,6 +13,10 @@ public sealed class ReasoningCache : IDisposable
 {
     private const string AmbiguousEntryId = "\u001eambiguous\u001e";
     private const string SelectBlobSql = "SELECT payload FROM reasoning_blobs WHERE session_id = @session_id";
+    private const string SelectAnthropicRecoverySql =
+        "SELECT b.session_id, b.payload FROM reasoning_blobs b " +
+        "JOIN reasoning_sessions s ON s.session_id = b.session_id " +
+        "WHERE b.session_id <> @current_session_id AND s.last_used >= @cutoff";
     private const string UpsertBlobSql =
         "INSERT INTO reasoning_blobs (session_id, payload) VALUES (@session_id, @payload) " +
         "ON CONFLICT(session_id) DO UPDATE SET payload = excluded.payload";
@@ -83,6 +87,8 @@ public sealed class ReasoningCache : IDisposable
             var state = LoadSession(sessionId);
             var restored = 0;
             var misses = 0;
+            var imported = false;
+            Dictionary<string, AnthropicRecoveryCandidate?>? recoveryIndex = null;
             foreach (var node in messages)
             {
                 if (node is not JsonObject message || GetString(message["role"]) != "assistant") continue;
@@ -90,8 +96,26 @@ public sealed class ReasoningCache : IDisposable
                 if (protocol == ReasoningProtocol.Anthropic)
                 {
                     if (message["content"] is not JsonArray content) restoredThisMessage = false;
-                    else if (HasCompleteThinkingContent(content)) continue;
-                    else restoredThisMessage = RestoreAnthropic(state, message, content);
+                    else
+                    {
+                        var serialized = FindAnthropic(state, content);
+                        restoredThisMessage = RestoreAnthropic(message, content, serialized);
+                        if (serialized is null && !IsThinkingDisabled(root) &&
+                            AnthropicToolIds(content).Any())
+                        {
+                            recoveryIndex ??= LoadAnthropicRecoveryIndex(sessionId);
+                            var candidate = FindAnthropicRecovery(content, recoveryIndex);
+                            if (candidate is not null)
+                            {
+                                restoredThisMessage = RestoreAnthropic(message, content, candidate.Payload);
+                                if (message["content"] is JsonArray recoveredContent)
+                                    imported |= CaptureAnthropicContentCore(state, recoveredContent);
+                                _logger?.LogInformation(
+                                    "Recovered Anthropic reasoning for session {Session} from cached session {SourceSession} using an unambiguous tool-use ID.",
+                                    ShortId(sessionId), ShortId(candidate.SessionId));
+                            }
+                        }
+                    }
                 }
                 else
                 {
@@ -100,15 +124,24 @@ public sealed class ReasoningCache : IDisposable
                 }
 
                 if (restoredThisMessage) restored++;
-                else if (requiresReasoningReplay) misses++;
+                else if (requiresReasoningReplay &&
+                         (protocol != ReasoningProtocol.Anthropic ||
+                          message["content"] is not JsonArray content ||
+                          !HasCompleteThinkingContent(content)))
+                    misses++;
             }
 
-            if (restored > 0 || misses > 0)
+            if (imported)
+            {
+                SaveSession(sessionId, state);
+                RunMaintenance(sessionId);
+            }
+            else if (restored > 0 || misses > 0)
             {
                 TouchSession(sessionId);
-                _restored += restored;
-                _cacheMisses += misses;
             }
+            _restored += restored;
+            _cacheMisses += misses;
             return new ReasoningRestoreResult(restored, misses);
         }
     }
@@ -478,11 +511,13 @@ public sealed class ReasoningCache : IDisposable
         return true;
     }
 
-    private bool RestoreAnthropic(SessionState state, JsonObject message, JsonArray content)
+    private static string? FindAnthropic(SessionState state, JsonArray content) =>
+        FindByToolId(state, state.AnthropicByToolId, AnthropicToolIds(content)) ??
+        FindByIndex(state, state.AnthropicByFingerprint, Hash(AnthropicFingerprint(content))) ??
+        FindTextHashValue(state, state.AnthropicByTextHash, AnthropicTextValues(content));
+
+    private static bool RestoreAnthropic(JsonObject message, JsonArray content, string? serialized)
     {
-        var serialized = FindByToolId(state, state.AnthropicByToolId, AnthropicToolIds(content)) ??
-                         FindByIndex(state, state.AnthropicByFingerprint, Hash(AnthropicFingerprint(content))) ??
-                         FindTextHashValue(state, state.AnthropicByTextHash, AnthropicTextValues(content));
         if (string.IsNullOrEmpty(serialized)) return false;
         JsonArray? thinking;
         try
@@ -494,12 +529,82 @@ public sealed class ReasoningCache : IDisposable
             return false;
         }
         if (thinking is null) return false;
+        var currentThinking = new JsonArray(content.Where(IsThinkingBlock)
+            .Select(block => block?.DeepClone()).ToArray());
+        if (CanonicalJson.Serialize(currentThinking) == CanonicalJson.Serialize(thinking))
+            return false;
         var restored = new JsonArray();
         foreach (var block in thinking) restored.Add(block?.DeepClone());
         foreach (var block in content.Where(block => !IsThinkingBlock(block)))
             restored.Add(block?.DeepClone());
         message["content"] = restored;
         return true;
+    }
+
+    private Dictionary<string, AnthropicRecoveryCandidate?> LoadAnthropicRecoveryIndex(string currentSessionId)
+    {
+        var index = new Dictionary<string, AnthropicRecoveryCandidate?>(StringComparer.Ordinal);
+        var ambiguous = new HashSet<string>(StringComparer.Ordinal);
+        var cutoff = NowUnixSeconds() - Math.Max(1, (long)_options.SessionTtl.TotalSeconds);
+        var rows = _db.ExecuteQuery(SelectAnthropicRecoverySql, Parameters(
+            ("@current_session_id", currentSessionId), ("@cutoff", cutoff)));
+        foreach (var row in rows)
+        {
+            if (row["session_id"] is not string sourceSessionId ||
+                row["payload"] is not string serializedState)
+                continue;
+            SessionState? state;
+            try
+            {
+                state = JsonSerializer.Deserialize<SessionState>(serializedState);
+            }
+            catch (JsonException exception)
+            {
+                _logger?.LogWarning(exception,
+                    "Anthropic cache session {Session} could not be parsed during cross-session recovery.",
+                    ShortId(sourceSessionId));
+                continue;
+            }
+            if (state is not { Version: 1 }) continue;
+            state.Normalize();
+            foreach (var (toolIdHash, entryId) in state.AnthropicByToolId)
+            {
+                if (ambiguous.Contains(toolIdHash)) continue;
+                var payload = Resolve(state, entryId);
+                if (payload is null)
+                {
+                    ambiguous.Add(toolIdHash);
+                    index.Remove(toolIdHash);
+                    continue;
+                }
+                if (!index.TryGetValue(toolIdHash, out var existing))
+                {
+                    index[toolIdHash] = new AnthropicRecoveryCandidate(sourceSessionId, payload);
+                    continue;
+                }
+                if (existing is null || existing.SessionId != sourceSessionId || existing.Payload != payload)
+                {
+                    ambiguous.Add(toolIdHash);
+                    index[toolIdHash] = null;
+                }
+            }
+        }
+        return index;
+    }
+
+    private static AnthropicRecoveryCandidate? FindAnthropicRecovery(
+        JsonArray content, Dictionary<string, AnthropicRecoveryCandidate?> index)
+    {
+        AnthropicRecoveryCandidate? match = null;
+        foreach (var id in AnthropicToolIds(content))
+        {
+            if (!index.TryGetValue(Hash(id), out var candidate)) continue;
+            if (candidate is null) return null;
+            if (match is null) match = candidate;
+            else if (match.SessionId != candidate.SessionId || match.Payload != candidate.Payload)
+                return null;
+        }
+        return match;
     }
 
     private static string? FindByToolId(SessionState state, Dictionary<string, string> index, IEnumerable<string> ids)
@@ -563,7 +668,8 @@ public sealed class ReasoningCache : IDisposable
         content.OfType<JsonObject>()
             .Where(block => GetString(block["type"]) == "tool_use")
             .Select(block => GetString(block["id"]))
-            .Where(id => id is not null).Select(id => id!);
+            .Where(id => !string.IsNullOrWhiteSpace(id))
+            .Select(id => id!);
 
     private static bool IsThinkingBlock(JsonNode? block)
     {
@@ -677,4 +783,6 @@ public sealed class ReasoningCache : IDisposable
             AnthropicByTextHash ??= new(StringComparer.Ordinal);
         }
     }
+
+    private sealed record AnthropicRecoveryCandidate(string SessionId, string Payload);
 }
