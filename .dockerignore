@@ -1,0 +1,13 @@
+.git
+.github
+.vs
+.idea
+**/bin
+**/obj
+tests
+test
+.env
+.env.*
+*.scdb
+*.scdb.*
+*.log

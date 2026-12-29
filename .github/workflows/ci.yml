@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 11
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+
+      - name: Restore
+        run: dotnet restore tests/SharpCoreDeepseekProxy.Tests.csproj
+
+      - name: Build tests
+        run: dotnet build tests/SharpCoreDeepseekProxy.Tests.csproj --configuration Release --no-restore
+
+      - name: Run tests
+        run: dotnet run --project tests/SharpCoreDeepseekProxy.Tests.csproj --configuration Release --no-build
+
+      - name: Publish release
+        run: dotnet publish SharpCoreDeepseekProxy.csproj --configuration Release --no-restore --output ./publish

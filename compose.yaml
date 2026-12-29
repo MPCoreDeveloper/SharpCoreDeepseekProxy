@@ -1,0 +1,18 @@
+services:
+  sharpcore-deepseek-proxy:
+    build: .
+    image: ghcr.io/mpcoredeveloper/sharpcoredeepseekproxy:latest
+    environment:
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:?Set DEEPSEEK_API_KEY in your environment or .env file}
+      REASONING_DB_PATH: ${REASONING_DB_PATH:-/data/reasoning.scdb}
+      REASONING_DB_PASSWORD: ${REASONING_DB_PASSWORD:-}
+      REASONING_MAX_MIB: ${REASONING_MAX_MIB:-64}
+      REASONING_SESSION_TTL_HOURS: ${REASONING_SESSION_TTL_HOURS:-168}
+    ports:
+      - "127.0.0.1:8787:8787"
+    restart: unless-stopped
+    volumes:
+      - reasoning-cache:/data
+
+volumes:
+  reasoning-cache:
