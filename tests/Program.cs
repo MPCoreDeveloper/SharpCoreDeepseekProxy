@@ -414,6 +414,40 @@ void TestStreamingCaptures()
     Assert(fingerprintRestore.Restored == 1 &&
            fingerprintOnlyRequest["messages"]![0]!["content"]![0]!["signature"]!.GetValue<string>() == "sig-2",
         "Anthropic SSE input_json_delta fragments should rebuild tool_use input for fingerprint matching.");
+
+    using var unfinishedStreamCache = CreateCache();
+    var unfinishedCollector = new SseCollector(unfinishedStreamCache, "anthropic-stream-without-stop");
+    var unfinishedStream = """
+    data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}
+
+    data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"captured before EOF"}}
+
+    data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-before-eof"}}
+
+    data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu-before-eof","name":"lookup","input":{}}}
+    """;
+    var unfinishedBytes = Encoding.UTF8.GetBytes(unfinishedStream);
+    for (var offset = 0; offset < unfinishedBytes.Length; offset += 11)
+        unfinishedCollector.Push(unfinishedBytes.AsSpan(offset, Math.Min(11, unfinishedBytes.Length - offset)));
+    unfinishedCollector.Complete();
+
+    var unfinishedRequest = JsonNode.Parse("""
+    {
+      "tools": [{ "name": "lookup" }],
+      "messages": [{
+        "role": "assistant",
+        "content": [{ "type": "tool_use", "id": "toolu-before-eof", "name": "lookup", "input": {} }]
+      }]
+    }
+    """)!;
+    var unfinishedRestore = unfinishedStreamCache.Restore(
+        unfinishedRequest, "anthropic-stream-without-stop", ReasoningProtocol.Anthropic);
+    Assert(unfinishedRestore.Restored == 1 &&
+           unfinishedRequest["messages"]![0]!["content"]![0]!["thinking"]!.GetValue<string>() ==
+               "captured before EOF" &&
+           unfinishedRequest["messages"]![0]!["content"]![0]!["signature"]!.GetValue<string>() ==
+               "sig-before-eof",
+        "Complete Anthropic thinking should be cached when the SSE stream ends without message_stop.");
 }
 
 void TestPersistenceAcrossReopen()

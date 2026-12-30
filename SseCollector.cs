@@ -43,6 +43,7 @@ public sealed class SseCollector(ReasoningCache cache, string sessionId)
         _buffer.Append(chars, 0, count);
         if (_buffer.Length > 0) ParseEvent(_buffer.ToString());
         _buffer.Clear();
+        CaptureAnthropicBlocks();
         FinishOpenAi();
     }
 
@@ -113,11 +114,7 @@ public sealed class SseCollector(ReasoningCache cache, string sessionId)
         }
         if (type == "message_stop")
         {
-            FinalizeAnthropicBlocks();
-            cache.CaptureAnthropicContent(new JsonArray(_anthropicBlocks.Values
-                .Select(block => (JsonNode?)block.DeepClone()).ToArray()), sessionId);
-            _anthropicBlocks.Clear();
-            _anthropicToolInputs.Clear();
+            CaptureAnthropicBlocks();
             return;
         }
 
@@ -175,6 +172,15 @@ public sealed class SseCollector(ReasoningCache cache, string sessionId)
     private void FinalizeAnthropicBlocks()
     {
         foreach (var index in _anthropicToolInputs.Keys.ToList()) FinalizeAnthropicBlock(index);
+        _anthropicToolInputs.Clear();
+    }
+
+    private void CaptureAnthropicBlocks()
+    {
+        FinalizeAnthropicBlocks();
+        cache.CaptureAnthropicContent(new JsonArray(_anthropicBlocks.Values
+            .Select(block => (JsonNode?)block.DeepClone()).ToArray()), sessionId);
+        _anthropicBlocks.Clear();
         _anthropicToolInputs.Clear();
     }
 
