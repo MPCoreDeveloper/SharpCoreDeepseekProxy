@@ -97,6 +97,88 @@ public sealed class ProtocolNormalizer
         }
 
         changes += ReorderToolResults(messages);
+        if (anthropic)
+            changes += RepairAnthropicToolTurns(messages);
+        return changes;
+    }
+
+    private static int RepairAnthropicToolTurns(JsonArray messages)
+    {
+        var changes = 0;
+        var knownToolUseIds = new HashSet<string>(StringComparer.Ordinal);
+        for (var i = 0; i < messages.Count; i++)
+        {
+            if (messages[i] is not JsonObject assistant ||
+                assistant["content"] is not JsonArray content ||
+                !string.Equals(assistant["role"]?.GetValue<string>(), "assistant", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            var toolUseIds = content.OfType<JsonObject>()
+                .Where(block => block["type"]?.GetValue<string>() == "tool_use")
+                .Select(block => block["id"]?.GetValue<string>())
+                .Where(id => !string.IsNullOrWhiteSpace(id))
+                .Select(id => id!)
+                .ToHashSet(StringComparer.Ordinal);
+            knownToolUseIds.UnionWith(toolUseIds);
+            if (toolUseIds.Count == 0)
+                continue;
+
+            var answeredIds = new HashSet<string>(StringComparer.Ordinal);
+            if (i + 1 < messages.Count &&
+                messages[i + 1] is JsonObject next &&
+                string.Equals(next["role"]?.GetValue<string>(), "user", StringComparison.OrdinalIgnoreCase) &&
+                next["content"] is JsonArray nextContent)
+            {
+                foreach (var block in nextContent.OfType<JsonObject>())
+                    if (block["type"]?.GetValue<string>() == "tool_result")
+                    {
+                        var id = block["tool_use_id"]?.GetValue<string>();
+                        if (!string.IsNullOrWhiteSpace(id))
+                            answeredIds.Add(id);
+                    }
+            }
+
+            for (var j = content.Count - 1; j >= 0; j--)
+                if (content[j] is JsonObject block &&
+                    block["type"]?.GetValue<string>() == "tool_use")
+                {
+                    var id = block["id"]?.GetValue<string>();
+                    if (string.IsNullOrWhiteSpace(id) || !answeredIds.Contains(id))
+                    {
+                        content.RemoveAt(j);
+                        changes++;
+                    }
+                }
+        }
+        for (var i = 0; i < messages.Count; i++)
+        {
+            if (messages[i] is not JsonObject message ||
+                !string.Equals(message["role"]?.GetValue<string>(), "user", StringComparison.OrdinalIgnoreCase) ||
+                message["content"] is not JsonArray content)
+                continue;
+            for (var j = content.Count - 1; j >= 0; j--)
+                if (content[j] is JsonObject block &&
+                    block["type"]?.GetValue<string>() == "tool_result")
+                {
+                    var id = block["tool_use_id"]?.GetValue<string>();
+                    if (string.IsNullOrWhiteSpace(id) || !knownToolUseIds.Contains(id))
+                    {
+                        content.RemoveAt(j);
+                        changes++;
+                    }
+                }
+        }
+        for (var i = messages.Count - 1; i >= 0; i--)
+        {
+            if (messages[i] is not JsonObject message ||
+                message["content"] is not JsonArray content)
+                continue;
+            if (content.Count == 0)
+            {
+                messages.RemoveAt(i);
+                changes++;
+            }
+        }
         return changes;
     }
 

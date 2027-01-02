@@ -32,6 +32,7 @@ try
     await TestOpenAiRestoreAndIsolation();
     TestProtocolNormalizer();
     TestSseSanitizer();
+    TestAnthropicOrphanToolUseRepair();
     TestAnthropicRestoreAndNoForgedThinking();
     TestAnthropicRecoveryAfterCompaction();
     TestStreamingCaptures();
@@ -83,6 +84,43 @@ void TestProtocolNormalizer()
     var content = request["messages"]![0]!["content"]!.AsArray();
     Assert(content[0]!["type"]!.GetValue<string>() == "thinking",
         "Thinking/tool blocks should be reordered before text.");
+}
+
+void TestAnthropicOrphanToolUseRepair()
+{
+    var configuration = new ConfigurationBuilder().Build();
+    var normalizer = new ProtocolNormalizer(configuration);
+    var request = JsonNode.Parse("""
+    {
+      "messages": [
+        {"role":"assistant","content":[
+          {"type":"tool_use","id":"call_00_missing","name":"lookup","input":{"q":"one"}},
+          {"type":"tool_use","id":"call_01_missing","name":"lookup","input":{"q":"two"}}
+        ]},
+        {"role":"assistant","content":[{"type":"text","text":"No tool results followed."}]}
+      ]
+    }
+    """)!;
+
+    var result = normalizer.Normalize(request, anthropic: true);
+    Assert(result.Changes > 0 && request["messages"]!.AsArray().Count == 1,
+        "Orphan Anthropic tool_use blocks and now-empty messages should be removed before the request reaches DeepSeek.");
+    var retainedAssistant = request["messages"]![0]!["content"]!.AsArray();
+    Assert(retainedAssistant.Count == 1 &&
+           retainedAssistant[0]!["type"]!.GetValue<string>() == "text",
+        "Removing orphan tool_use blocks should preserve non-tool assistant content.");
+
+    var matched = JsonNode.Parse("""
+    {
+      "messages": [
+        {"role":"assistant","content":[{"type":"tool_use","id":"call-ok","name":"lookup","input":{"q":"one"}}]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"call-ok","content":"Found it"}]}
+      ]
+    }
+    """)!;
+    normalizer.Normalize(matched, anthropic: true);
+    Assert(matched["messages"]![0]!["content"]!.AsArray().Count == 1,
+        "Matched tool_use/tool_result turns should remain intact.");
 }
 
 void TestSseSanitizer()
