@@ -40,7 +40,7 @@ public sealed class ProtocolNormalizer
         }
 
         if (root["messages"] is JsonArray messages)
-            changes += NormalizeMessages(messages, anthropic);
+            changes += NormalizeMessages(messages, anthropic, IsThinkingEnabled(root));
 
         if (root["thinking"] is JsonObject thinking &&
             string.Equals(thinking["type"]?.GetValue<string>(), "adaptive", StringComparison.OrdinalIgnoreCase))
@@ -52,7 +52,7 @@ public sealed class ProtocolNormalizer
         return new NormalizationResult(changes, 0);
     }
 
-    private static int NormalizeMessages(JsonArray messages, bool anthropic)
+    private static int NormalizeMessages(JsonArray messages, bool anthropic, bool thinkingEnabled)
     {
         var changes = 0;
 
@@ -90,6 +90,42 @@ public sealed class ProtocolNormalizer
                         }
                 }
                 message["content"] = new JsonArray(ordered.Cast<JsonNode?>().ToArray());
+                if (thinkingEnabled &&
+                    string.Equals(message["role"]?.GetValue<string>(), "assistant", StringComparison.OrdinalIgnoreCase) &&
+                    !content.Any(block => block is JsonObject obj &&
+                        (obj["type"]?.GetValue<string>() == "thinking" ||
+                         obj["type"]?.GetValue<string>() == "redacted_thinking")))
+                {
+                    var withThinking = new JsonArray(
+                        new JsonObject
+                        {
+                            ["type"] = "thinking",
+                            ["thinking"] = " ",
+                            ["signature"] = ""
+                        });
+                    foreach (var block in ordered)
+                        withThinking.Add(block.DeepClone());
+                    message["content"] = withThinking;
+                    changes++;
+                }
+            }
+            else if (anthropic && message["role"]?.GetValue<string>() == "assistant")
+            {
+                if (message["content"] is JsonValue text && text.TryGetValue<string>(out var textValue))
+                {
+                    var stringContent = new JsonArray(
+                        new JsonObject { ["type"] = "text", ["text"] = textValue });
+                    if (thinkingEnabled)
+                        stringContent.Insert(0,
+                            new JsonObject
+                            {
+                                ["type"] = "thinking",
+                                ["thinking"] = " ",
+                                ["signature"] = ""
+                            });
+                    message["content"] = stringContent;
+                    changes++;
+                }
             }
 
             if (!anthropic && message["tool_calls"] is JsonArray toolCalls)
@@ -247,6 +283,13 @@ public sealed class ProtocolNormalizer
 
     private static bool IsUnsupportedAdaptiveBlock(JsonObject block) =>
         block["type"]?.GetValue<string>() == "adaptive";
+
+    private static bool IsThinkingEnabled(JsonObject request)
+    {
+        var mode = request["thinking"]?["type"]?.GetValue<string>();
+        return string.Equals(mode, "enabled", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(mode, "adaptive", StringComparison.OrdinalIgnoreCase);
+    }
 
     private static int BlockPriority(JsonObject block) =>
         block["type"]?.GetValue<string>() switch

@@ -31,6 +31,7 @@ try
 {
     await TestOpenAiRestoreAndIsolation();
     TestProtocolNormalizer();
+    TestAnthropicThinkingPlaceholderRepair();
     TestSseSanitizer();
     TestAnthropicOrphanToolUseRepair();
     TestAnthropicRestoreAndNoForgedThinking();
@@ -84,6 +85,27 @@ void TestProtocolNormalizer()
     var content = request["messages"]![0]!["content"]!.AsArray();
     Assert(content[0]!["type"]!.GetValue<string>() == "thinking",
         "Thinking/tool blocks should be reordered before text.");
+}
+
+void TestAnthropicThinkingPlaceholderRepair()
+{
+    var normalizer = new ProtocolNormalizer(new ConfigurationBuilder().Build());
+    var request = JsonNode.Parse("""
+    {
+      "thinking": {"type":"enabled","budget_tokens":1024},
+      "messages": [
+        {"role":"assistant","content":[{"type":"text","text":"No replayed thinking."}]},
+        {"role":"assistant","content":"String-content assistant turn"}
+      ]
+    }
+    """)!;
+
+    var result = normalizer.Normalize(request, anthropic: true);
+    var messages = request["messages"]!.AsArray();
+    Assert(result.Changes > 0 &&
+           messages[0]!["content"]![0]!["type"]!.GetValue<string>() == "thinking" &&
+           messages[1]!["content"]![0]!["type"]!.GetValue<string>() == "thinking",
+        "Thinking mode should inject replayable thinking blocks into every assistant turn.");
 }
 
 void TestAnthropicOrphanToolUseRepair()
