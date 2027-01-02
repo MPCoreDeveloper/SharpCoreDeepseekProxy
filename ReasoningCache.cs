@@ -99,7 +99,7 @@ public sealed class ReasoningCache : IDisposable
                         var serialized = FindAnthropic(state, content);
                         restoredThisMessage = RestoreAnthropic(message, content, serialized);
                         if (serialized is null && !IsThinkingDisabled(root) &&
-                            AnthropicToolIds(content).Any())
+                            (AnthropicToolIds(content).Any() || AnthropicTextValues(content).Any()))
                         {
                             recoveryIndex ??= LoadAnthropicRecoveryIndex(sessionId);
                             var candidate = FindAnthropicRecovery(content, recoveryIndex);
@@ -570,33 +570,31 @@ public sealed class ReasoningCache : IDisposable
             }
             if (state is not { Version: 1 }) continue;
             state.Normalize();
-            foreach (var (toolIdHash, entryId) in state.AnthropicByToolId)
+            void AddCandidate(string key, string entryId)
             {
-                if (ambiguous.Contains(toolIdHash)) continue;
+                if (ambiguous.Contains(key)) return;
                 var payload = Resolve(state, entryId);
-                if (payload is null)
+                if (payload is null || !IsCompleteAnthropicPayload(payload))
                 {
-                    ambiguous.Add(toolIdHash);
-                    index.Remove(toolIdHash);
-                    continue;
+                    ambiguous.Add(key);
+                    index.Remove(key);
+                    return;
                 }
-                if (!IsCompleteAnthropicPayload(payload))
+                if (!index.TryGetValue(key, out var existing))
                 {
-                    ambiguous.Add(toolIdHash);
-                    index.Remove(toolIdHash);
-                    continue;
-                }
-                if (!index.TryGetValue(toolIdHash, out var existing))
-                {
-                    index[toolIdHash] = new AnthropicRecoveryCandidate(sourceSessionId, payload);
-                    continue;
+                    index[key] = new AnthropicRecoveryCandidate(sourceSessionId, payload);
+                    return;
                 }
                 if (existing is null || existing.SessionId != sourceSessionId || existing.Payload != payload)
                 {
-                    ambiguous.Add(toolIdHash);
-                    index[toolIdHash] = null;
+                    ambiguous.Add(key);
+                    index[key] = null;
                 }
             }
+            foreach (var (toolIdHash, entryId) in state.AnthropicByToolId)
+                AddCandidate("tool:" + toolIdHash, entryId);
+            foreach (var (textHash, entryId) in state.AnthropicByTextHash)
+                AddCandidate("text:" + textHash, entryId);
         }
         return index;
     }
@@ -607,7 +605,15 @@ public sealed class ReasoningCache : IDisposable
         AnthropicRecoveryCandidate? match = null;
         foreach (var id in AnthropicToolIds(content))
         {
-            if (!index.TryGetValue(Hash(id), out var candidate)) continue;
+            if (!index.TryGetValue("tool:" + Hash(id), out var candidate)) continue;
+            if (candidate is null) return null;
+            if (match is null) match = candidate;
+            else if (match.SessionId != candidate.SessionId || match.Payload != candidate.Payload)
+                return null;
+        }
+        foreach (var text in AnthropicTextValues(content))
+        {
+            if (!index.TryGetValue("text:" + Hash(text), out var candidate)) continue;
             if (candidate is null) return null;
             if (match is null) match = candidate;
             else if (match.SessionId != candidate.SessionId || match.Payload != candidate.Payload)

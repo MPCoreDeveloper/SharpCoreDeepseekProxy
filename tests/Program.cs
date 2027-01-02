@@ -398,6 +398,28 @@ void TestAnthropicRecoveryAfterCompaction()
     Assert(repeatResult.Restored == 0,
         "Recovered Anthropic reasoning should be imported into the new session for later requests.");
 
+    using var textCache = CreateCache();
+    textCache.CaptureAnthropicContent(new JsonArray(
+        JsonNode.Parse("""{"type":"thinking","thinking":"Recovered text reasoning.","signature":"text-signature"}"""),
+        JsonNode.Parse("""{"type":"text","text":"Stable assistant text"}""")),
+        "text-source");
+    var textRequest = JsonNode.Parse("""
+    {
+      "tools": [{ "name": "lookup" }],
+      "messages": [{
+        "role": "assistant",
+        "content": [
+          { "type": "thinking", "thinking": "", "signature": "" },
+          { "type": "text", "text": "Stable assistant text" }
+        ]
+      }]
+    }
+    """)!;
+    var textResult = textCache.Restore(textRequest, "text-new-session", ReasoningProtocol.Anthropic);
+    Assert(textResult.Restored == 1 &&
+           textRequest["messages"]![0]!["content"]![0]!["thinking"]!.GetValue<string>() == "Recovered text reasoning.",
+        "Stable assistant text should recover Anthropic thinking across a new derived session.");
+
     using var ambiguousCache = CreateCache();
     ambiguousCache.CaptureAnthropicContent(new JsonArray(
         JsonNode.Parse("""{"type":"thinking","thinking":"Reasoning A.","signature":"signature-a"}"""),
