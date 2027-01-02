@@ -3,7 +3,9 @@ using System.Text;
 using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
+using SharpCoreDB;
 using SharpCoreDeepseekProxy;
 
 var tempRoot = Path.Combine(Path.GetTempPath(), "sharpcore-deepseek-proxy-tests", Guid.NewGuid().ToString("N"));
@@ -12,17 +14,56 @@ var cacheNumber = 0;
 
 string NextDbPath() => Path.Combine(tempRoot, $"cache-{Interlocked.Increment(ref cacheNumber)}.scdb");
 
+const string FailingAnthropicRequestJson = """
+{
+  "model": "deepseek-v4-pro",
+  "max_tokens": 4096,
+  "thinking": { "type": "enabled", "budget_tokens": 2048 },
+  "tools": [{
+    "name": "run_shell",
+    "description": "Run a shell command",
+    "input_schema": {
+      "type": "object",
+      "properties": { "command": { "type": "string" } },
+      "required": ["command"]
+    }
+  }],
+  "messages": [
+    { "role": "user", "content": "Run git status and summarize." },
+    {
+      "role": "assistant",
+      "content": [
+        { "type": "tool_use", "id": "toolu_01ABC", "name": "run_shell", "input": { "command": "git status" } }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        { "type": "tool_result", "tool_use_id": "toolu_01ABC", "content": "On branch main\nnothing to commit" }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [{ "type": "text", "text": "The working tree is clean." }]
+    },
+    { "role": "user", "content": "Thanks, now list the files." }
+  ]
+}
+""";
+
 ReasoningCache CreateCache(
     long maxBytes = 64L * 1024 * 1024,
     TimeSpan? sessionTtl = null,
     TimeProvider? timeProvider = null,
     string? databasePath = null,
-    string password = "test-password") =>
+    string password = "test-password",
+    int maxItems = 10_000) =>
     new(new ReasoningCacheOptions
     {
         DatabasePath = databasePath ?? NextDbPath(),
         Password = password,
         MaxTotalBytes = maxBytes,
+        MaxItems = maxItems,
         SessionTtl = sessionTtl ?? TimeSpan.FromDays(7),
         TimeProvider = timeProvider ?? TimeProvider.System
     });
@@ -40,8 +81,14 @@ try
     TestIdleSessionExpiry();
     TestWrongPasswordQuarantine();
     TestSessionIdentity();
+    TestReasoningBackfillDetectionAndFingerprint();
+    TestPlaceholderInjectionAndModes();
+    TestPersistentCacheLimitsAndSweeper();
+    TestSchemaUpgradeFromOldSessionsTable();
     await TestProxyEndToEndAsync();
     await TestAnthropicProxyEndToEndAsync();
+    await TestReproOldProxyReturns400NewProxyReturns200Async();
+    await TestProxyFallbackModesEndToEndAsync();
     Console.WriteLine("All reasoning proxy tests passed.");
 }
 
@@ -688,6 +735,401 @@ void TestWrongPasswordQuarantine()
     Assert(backups.Length == 1, "The unreadable database should be quarantined instead of deleted.");
 }
 
+void TestReasoningBackfillDetectionAndFingerprint()
+{
+    Assert(ReasoningFingerprint.Fnv1a64("hello") == "a430d84680aabd0b",
+        "The reasoning fingerprint should use FNV-1a 64-bit.");
+    Assert(ReasoningBackfill.ParseFallbackMode(null) == ReasoningFallbackMode.Placeholder &&
+           ReasoningBackfill.ParseFallbackMode("STRIP") == ReasoningFallbackMode.Strip &&
+           ReasoningBackfill.ParseFallbackMode("fail") == ReasoningFallbackMode.Fail,
+        "REASONING_FALLBACK_MODE should parse placeholder, strip and fail.");
+
+    var payload = JsonNode.Parse(FailingAnthropicRequestJson)!;
+    var detected = ReasoningBackfill.DetectMissing(payload.AsObject(), anthropic: true, "deepseek-v4-pro");
+    Assert(detected.Count == 2 &&
+           detected[0].Index == 1 && detected[0].HasToolUse &&
+           detected[1].Index == 3 && !detected[1].HasToolUse &&
+           detected.All(turn => turn.Fingerprint.Length == 16),
+        "Detection should find every assistant turn missing thinking in a tools request.");
+
+    var disabled = JsonNode.Parse(FailingAnthropicRequestJson)!;
+    disabled["thinking"] = new JsonObject { ["type"] = "disabled" };
+    Assert(ReasoningBackfill.DetectMissing(disabled.AsObject(), true, "deepseek-v4-pro").Count == 0,
+        "Thinking-disabled requests must not trigger reasoning backfill.");
+
+    var modelOnly = JsonNode.Parse("""
+    {
+      "model": "deepseek-reasoner",
+      "messages": [{ "role": "assistant", "content": [{ "type": "text", "text": "answer" }] }]
+    }
+    """)!.AsObject();
+    Assert(ReasoningBackfill.DetectMissing(modelOnly, true, "deepseek-reasoner").Count == 1,
+        "A DeepSeek thinking model should enable detection even without tools.");
+
+    var nonThinkingModel = JsonNode.Parse("""
+    {
+      "model": "deepseek-chat",
+      "messages": [{ "role": "assistant", "content": [{ "type": "text", "text": "answer" }] }]
+    }
+    """)!.AsObject();
+    Assert(ReasoningBackfill.DetectMissing(nonThinkingModel, true, "deepseek-chat").Count == 0,
+        "A non-thinking model without tools or thinking mode should not trigger detection.");
+
+    var withThinking = JsonNode.Parse("""
+    {
+      "tools": [{ "type": "function" }],
+      "messages": [{ "role": "assistant", "content": [
+        { "type": "thinking", "thinking": "already present" },
+        { "type": "text", "text": "answer" }
+      ] }]
+    }
+    """)!.AsObject();
+    Assert(ReasoningBackfill.DetectMissing(withThinking, true, "deepseek-v4-pro").Count == 0,
+        "Assistant turns that already contain a thinking block must be skipped.");
+
+    var openAiPayload = JsonNode.Parse("""
+    {
+      "model": "deepseek-v4-pro",
+      "tools": [{ "type": "function", "function": { "name": "lookup" } }],
+      "messages": [
+        { "role": "user", "content": "check" },
+        { "role": "assistant", "content": "Checking.", "tool_calls": [{ "id": "call-1", "type": "function", "function": { "name": "lookup", "arguments": "{}" } }] },
+        { "role": "tool", "tool_call_id": "call-1", "content": "done" }
+      ]
+    }
+    """)!.AsObject();
+    var openAiDetected = ReasoningBackfill.DetectMissing(openAiPayload, anthropic: false, "deepseek-v4-pro");
+    Assert(openAiDetected.Count == 1 && openAiDetected[0].Index == 1 && openAiDetected[0].HasToolUse,
+        "OpenAI-format assistant turns without reasoning_content should be detected.");
+    openAiPayload["messages"]![1]!["reasoning_content"] = "present";
+    Assert(ReasoningBackfill.DetectMissing(openAiPayload, false, "deepseek-v4-pro").Count == 0,
+        "OpenAI-format reasoning_content must satisfy detection.");
+}
+
+void TestPlaceholderInjectionAndModes()
+{
+    var payload = JsonNode.Parse(FailingAnthropicRequestJson)!;
+    var detected = ReasoningBackfill.DetectMissing(payload.AsObject(), true, "deepseek-v4-pro");
+    var outcome = ReasoningBackfill.ApplyFallback(payload.AsObject(), true, detected, ReasoningFallbackMode.Placeholder);
+    Assert(outcome.PlaceholdersInjected == 2 && !outcome.Failed,
+        "Placeholder mode should inject one block per missing assistant turn.");
+    var messages = payload["messages"]!.AsArray();
+    var firstContent = messages[1]!["content"]!.AsArray();
+    Assert(firstContent[0]!["type"]!.GetValue<string>() == "thinking" &&
+           firstContent[0]!["thinking"]!.GetValue<string>() == "(reasoning omitted)" &&
+           firstContent[0]!["signature"] is null &&
+           firstContent[1]!["type"]!.GetValue<string>() == "tool_use" &&
+           firstContent[1]!["id"]!.GetValue<string>() == "toolu_01ABC" &&
+           messages[3]!["content"]![0]!["type"]!.GetValue<string>() == "thinking",
+        "The injected Anthropic placeholder must precede tool_use/text blocks and preserve them.");
+    Assert(ReasoningBackfill.DetectMissing(payload.AsObject(), true, "deepseek-v4-pro").Count == 0 &&
+           ReasoningBackfill.ApplyFallback(payload.AsObject(), true, detected,
+               ReasoningFallbackMode.Placeholder).PlaceholdersInjected == 0,
+        "Placeholder injection must be idempotent on a second pass.");
+
+    var openAiPayload = JsonNode.Parse("""
+    {
+      "tools": [{ "type": "function" }],
+      "messages": [{ "role": "assistant", "content": "Checking.", "tool_calls": [{ "id": "call-1" }] }]
+    }
+    """)!.AsObject();
+    var openAiDetected = ReasoningBackfill.DetectMissing(openAiPayload, false, "deepseek-v4-pro");
+    ReasoningBackfill.ApplyFallback(openAiPayload, false, openAiDetected, ReasoningFallbackMode.Placeholder);
+    Assert(openAiPayload["messages"]![0]!["reasoning_content"]!.GetValue<string>() == "(reasoning omitted)" &&
+           ReasoningBackfill.DetectMissing(openAiPayload, false, "deepseek-v4-pro").Count == 0,
+        "OpenAI placeholder mode should inject reasoning_content and be idempotent.");
+
+    var stringContent = JsonNode.Parse("""
+    {
+      "tools": [{ "type": "function" }],
+      "messages": [{ "role": "assistant", "content": "plain text answer" }]
+    }
+    """)!.AsObject();
+    var stringDetected = ReasoningBackfill.DetectMissing(stringContent, true, "deepseek-v4-pro");
+    ReasoningBackfill.ApplyFallback(stringContent, true, stringDetected, ReasoningFallbackMode.Placeholder);
+    Assert(stringContent["messages"]![0]!["content"] is JsonArray converted &&
+           converted.Count == 2 &&
+           converted[0]!["type"]!.GetValue<string>() == "thinking" &&
+           converted[1]!["type"]!.GetValue<string>() == "text" &&
+           converted[1]!["text"]!.GetValue<string>() == "plain text answer",
+        "An Anthropic assistant message with string content should be converted to blocks when injecting.");
+
+    var stripPayload = JsonNode.Parse("""
+    {
+      "tools": [{ "type": "function" }],
+      "messages": [
+        { "role": "user", "content": "hello" },
+        { "role": "assistant", "content": [{ "type": "text", "text": "synthetic turn" }] },
+        { "role": "user", "content": "next" }
+      ]
+    }
+    """)!.AsObject();
+    var stripDetected = ReasoningBackfill.DetectMissing(stripPayload, true, "deepseek-v4-pro");
+    var stripOutcome = ReasoningBackfill.ApplyFallback(
+        stripPayload, true, stripDetected, ReasoningFallbackMode.Strip);
+    Assert(stripOutcome.MessagesStripped == 1 && stripOutcome.PlaceholdersInjected == 0 &&
+           stripPayload["messages"]!.AsArray().Count == 2,
+        "Strip mode should remove an offending assistant turn with no dependent tool results.");
+
+    var dependentPayload = JsonNode.Parse(FailingAnthropicRequestJson)!;
+    var dependentDetected = ReasoningBackfill.DetectMissing(dependentPayload.AsObject(), true, "deepseek-v4-pro");
+    var dependentOutcome = ReasoningBackfill.ApplyFallback(
+        dependentPayload.AsObject(), true, dependentDetected, ReasoningFallbackMode.Strip);
+    Assert(dependentOutcome.MessagesStripped == 1 && dependentOutcome.PlaceholdersInjected == 1 &&
+           dependentOutcome.StripSkippedByToolResults.Count == 1 &&
+           dependentOutcome.StripSkippedByToolResults[0].Index == 1,
+        "Strip mode must not remove a tool_use turn that has dependent tool results; it injects a placeholder.");
+
+    var failPayload = JsonNode.Parse(FailingAnthropicRequestJson)!;
+    var failDetected = ReasoningBackfill.DetectMissing(failPayload.AsObject(), true, "deepseek-v4-pro");
+    var beforeFail = failPayload.ToJsonString();
+    var failOutcome = ReasoningBackfill.ApplyFallback(
+        failPayload.AsObject(), true, failDetected, ReasoningFallbackMode.Fail);
+    Assert(failOutcome.Failed && failOutcome.Error!.Contains("REASONING_MISSING_DETECTED") &&
+           failPayload.ToJsonString() == beforeFail,
+        "Fail mode should return a clear error without mutating the request.");
+
+    using var cache = CreateCache();
+    cache.CaptureAnthropicContent(new JsonArray(
+        JsonNode.Parse("""{"type":"thinking","thinking":"cached reasoning","signature":"sig-cache"}"""),
+        JsonNode.Parse("""{"type":"tool_use","id":"toolu_01ABC","name":"run_shell","input":{"command":"git status"}}""")),
+        "backfill-session");
+    cache.CaptureAnthropicContent(new JsonArray(
+        JsonNode.Parse("""{"type":"thinking","thinking":"cached text reasoning","signature":"sig-text"}"""),
+        JsonNode.Parse("""{"type":"text","text":"The working tree is clean."}""")),
+        "backfill-session");
+    var cachePayload = JsonNode.Parse(FailingAnthropicRequestJson)!;
+    var cacheDetected = ReasoningBackfill.DetectMissing(cachePayload.AsObject(), true, "deepseek-v4-pro");
+    cache.Restore(cachePayload, "backfill-session", ReasoningProtocol.Anthropic, "corr-cache");
+    var afterRestore = ReasoningBackfill.ApplyFallback(
+        cachePayload.AsObject(), true, cacheDetected, ReasoningFallbackMode.Placeholder);
+    Assert(afterRestore.PlaceholdersInjected == 0 &&
+           cachePayload["messages"]![1]!["content"]![0]!["thinking"]!.GetValue<string>() == "cached reasoning" &&
+           cachePayload["messages"]![1]!["content"]![0]!["signature"]!.GetValue<string>() == "sig-cache",
+        "A cache hit should rehydrate the original thinking instead of injecting a placeholder.");
+
+    using var fnvCache = CreateCache();
+    fnvCache.CaptureAnthropicContent(new JsonArray(
+        JsonNode.Parse("""{"type":"thinking","thinking":"fnv reasoning","signature":"sig-fnv"}"""),
+        JsonNode.Parse("""{"type":"text","text":"alpha"}"""),
+        JsonNode.Parse("""{"type":"text","text":"beta"}""")), "fnv-session");
+    var reordered = JsonNode.Parse("""
+    {
+      "tools": [{ "name": "lookup" }],
+      "messages": [{ "role": "assistant", "content": [
+        { "type": "text", "text": "beta" },
+        { "type": "text", "text": "alpha" }
+      ] }]
+    }
+    """)!;
+    var fnvResult = fnvCache.Restore(reordered, "fnv-session", ReasoningProtocol.Anthropic);
+    Assert(fnvResult.Restored == 1 &&
+           reordered["messages"]![0]!["content"]![0]!["thinking"]!.GetValue<string>() == "fnv reasoning",
+        "FNV-1a fingerprint lookup should survive reordered content blocks.");
+}
+
+void TestPersistentCacheLimitsAndSweeper()
+{
+    var defaults = new ReasoningCacheOptions { DatabasePath = "x", Password = "y" };
+    Assert(defaults.SessionTtl == TimeSpan.FromHours(24) && defaults.MaxItems == 10_000,
+        "Default cache TTL should be 24 hours with a 10,000 entry capacity.");
+
+    var clock = new ManualTimeProvider(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
+    using (var cache = CreateCache(maxItems: 2, timeProvider: clock, sessionTtl: TimeSpan.FromHours(24)))
+    {
+        for (var i = 1; i <= 3; i++)
+        {
+            cache.CaptureOpenAiMessage(new JsonObject
+            {
+                ["content"] = $"turn {i}",
+                ["reasoning_content"] = $"reasoning {i}"
+            }, $"item-session-{i}");
+            clock.Now = clock.Now.AddMinutes(1);
+        }
+        var stats = cache.GetStats();
+        Assert(stats.Entries == 2 && stats.Sessions == 2 && stats.EvictedSessions == 1,
+            "The item capacity should evict the least-recently-used session as a whole.");
+
+        var evicted = JsonNode.Parse("""
+        { "tools": [{ "type": "function" }], "messages": [{ "role": "assistant", "content": "turn 1" }] }
+        """)!;
+        Assert(cache.Restore(evicted, "item-session-1", ReasoningProtocol.OpenAI).Restored == 0,
+            "The session evicted by the item cap should no longer restore reasoning.");
+
+        clock.Now = clock.Now.AddHours(25);
+        cache.Sweep();
+        var swept = cache.GetStats();
+        Assert(swept.Sessions == 0 && swept.Entries == 0 && swept.ExpiredSessions == 2,
+            "The background sweeper entry point should expire idle sessions and release entries.");
+    }
+
+    var databasePath = NextDbPath();
+    using (var first = CreateCache(databasePath: databasePath, maxItems: 5))
+    {
+        first.CaptureOpenAiMessage(new JsonObject
+        {
+            ["content"] = "persisted entry",
+            ["reasoning_content"] = "persisted reasoning"
+        }, "metadata-session");
+    }
+    using (var reopened = CreateCache(databasePath: databasePath, maxItems: 5))
+    {
+        var stats = reopened.GetStats();
+        Assert(stats.Sessions == 1 && stats.Entries == 1,
+            "The persisted entry count should be reloaded from the database.");
+    }
+}
+
+void TestSchemaUpgradeFromOldSessionsTable()
+{
+    var databasePath = NextDbPath();
+    var services = new ServiceCollection();
+    services.AddSharpCoreDB();
+    using (var provider = services.BuildServiceProvider())
+    {
+        var factory = provider.GetRequiredService<DatabaseFactory>();
+        var db = factory.Create(databasePath, "old-password");
+        db.ExecuteSQL("""
+            CREATE TABLE reasoning_sessions (
+                session_id TEXT PRIMARY KEY,
+                bytes INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                last_used INTEGER NOT NULL
+            )
+            """);
+        db.ExecuteSQL("CREATE TABLE reasoning_blobs (session_id TEXT PRIMARY KEY, payload TEXT NOT NULL)");
+        (db as IDisposable)?.Dispose();
+    }
+
+    using var cache = CreateCache(databasePath: databasePath, password: "old-password");
+    cache.CaptureOpenAiMessage(new JsonObject
+    {
+        ["content"] = "new turn",
+        ["reasoning_content"] = "new reason"
+    }, "upgraded-session");
+    var stats = cache.GetStats();
+    Assert(stats.Sessions == 1 && stats.Entries == 1 && stats.EvictedSessions == 0,
+        "Old cache files without the entries column should be upgraded in place via ALTER TABLE.");
+}
+
+async Task TestReproOldProxyReturns400NewProxyReturns200Async()
+{
+    var legacyHandler = new StrictDeepSeekHandler();
+    var legacyFactory = new StubHttpClientFactory(legacyHandler);
+    using var legacyCache = CreateCache();
+    var legacyConfiguration = new ConfigurationBuilder()
+        .AddInMemoryCollection(new Dictionary<string, string?> { ["DEEPSEEK_API_KEY"] = "test-key" })
+        .Build();
+
+    var legacyRequest = JsonNode.Parse(FailingAnthropicRequestJson)!;
+    var legacyNormalizer = new ProtocolNormalizer(legacyConfiguration);
+    legacyNormalizer.Normalize(legacyRequest, anthropic: true);
+    var legacyRestore = legacyCache.Restore(legacyRequest, "repro-session", ReasoningProtocol.Anthropic);
+    Assert(legacyRestore.CacheMisses == 2, "The reproduced payload should miss the empty legacy cache.");
+    using (var legacyClient = legacyFactory.CreateClient(ProxyService.HttpClientName))
+    {
+        using var legacyMessage = new HttpRequestMessage(
+            HttpMethod.Post, new Uri("https://api.deepseek.com/anthropic/v1/messages"))
+        {
+            Content = new StringContent(legacyRequest.ToJsonString(), Encoding.UTF8, "application/json")
+        };
+        using var legacyResponse = await legacyClient.SendAsync(legacyMessage);
+        var legacyBody = await legacyResponse.Content.ReadAsStringAsync();
+        Assert((int)legacyResponse.StatusCode == 400 &&
+               legacyBody.Contains("content[].thinking", StringComparison.Ordinal),
+            "The old proxy behavior (cache miss leaves the turn unchanged) must reproduce DeepSeek's 400.");
+    }
+
+    var handler = new StrictDeepSeekHandler();
+    var factory = new StubHttpClientFactory(handler);
+    using var cache = CreateCache();
+    var configuration = new ConfigurationBuilder()
+        .AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["DEEPSEEK_API_KEY"] = "test-key",
+            ["REASONING_FALLBACK_MODE"] = "placeholder"
+        })
+        .Build();
+    var metrics = new ProxyMetrics();
+    var proxy = new ProxyService(factory, cache, configuration, NullLogger<ProxyService>.Instance,
+        metrics: metrics);
+
+    var result = await SendAsync(proxy, "/anthropic/v1/messages", FailingAnthropicRequestJson);
+    Assert(result.Status == 200,
+        "The new proxy must repair the same failing payload with placeholders and return 200.");
+    var forwarded = JsonNode.Parse(handler.Requests[^1].Body)!;
+    var assistantTurns = forwarded["messages"]!.AsArray()
+        .OfType<JsonObject>()
+        .Where(message => message["role"]?.GetValue<string>() == "assistant")
+        .ToArray();
+    Assert(assistantTurns.Length == 2 &&
+           assistantTurns.All(message => message["content"] is JsonArray content &&
+               content.OfType<JsonObject>().Any(block =>
+                   block["type"]?.GetValue<string>() == "thinking" &&
+                   block["thinking"]?.GetValue<string>() == "(reasoning omitted)")),
+        "Every assistant turn in the repaired request should carry a placeholder thinking block.");
+    var rendered = metrics.Render();
+    Assert(rendered.Contains("reasoning_placeholders_injected_total 2", StringComparison.Ordinal) &&
+           rendered.Contains("reasoning_cache_misses_total 2", StringComparison.Ordinal),
+        "The /metrics output should expose placeholder and cache-miss counters.");
+}
+
+async Task TestProxyFallbackModesEndToEndAsync()
+{
+    var failHandler = new StrictDeepSeekHandler();
+    var failFactory = new StubHttpClientFactory(failHandler);
+    using (var failCache = CreateCache())
+    {
+        var failConfiguration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["DEEPSEEK_API_KEY"] = "test-key",
+                ["REASONING_FALLBACK_MODE"] = "fail"
+            })
+            .Build();
+        var failProxy = new ProxyService(failFactory, failCache, failConfiguration,
+            NullLogger<ProxyService>.Instance);
+        var failed = await SendAsync(failProxy, "/anthropic/v1/messages", FailingAnthropicRequestJson);
+        Assert(failed.Status == 422 && failed.Body.Contains("REASONING_MISSING_DETECTED", StringComparison.Ordinal) &&
+               failHandler.Requests.Count == 0,
+            "Fail mode should return a proxy-side 422 error without forwarding the request.");
+    }
+
+    var stripHandler = new StrictDeepSeekHandler();
+    var stripFactory = new StubHttpClientFactory(stripHandler);
+    using (var stripCache = CreateCache())
+    {
+        var stripConfiguration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["DEEPSEEK_API_KEY"] = "test-key",
+                ["REASONING_FALLBACK_MODE"] = "strip"
+            })
+            .Build();
+        var stripProxy = new ProxyService(stripFactory, stripCache, stripConfiguration,
+            NullLogger<ProxyService>.Instance);
+        var stripBody = """
+        {
+          "model": "deepseek-v4-pro",
+          "max_tokens": 1000,
+          "tools": [{ "name": "run_shell", "input_schema": { "type": "object" } }],
+          "messages": [
+            { "role": "user", "content": "hello" },
+            { "role": "assistant", "content": [{ "type": "text", "text": "synthetic completion notice" }] },
+            { "role": "user", "content": "continue" }
+          ]
+        }
+        """;
+        var stripped = await SendAsync(stripProxy, "/anthropic/v1/messages", stripBody);
+        Assert(stripped.Status == 200, "Strip mode should remove an unneeded assistant turn and succeed.");
+        var forwarded = JsonNode.Parse(stripHandler.Requests[^1].Body)!;
+        Assert(forwarded["messages"]!.AsArray().Count == 2 &&
+               forwarded["messages"]!.AsArray().All(message =>
+                   message!["role"]!.GetValue<string>() != "assistant"),
+            "Strip mode should remove the offending assistant message from the forwarded history.");
+    }
+}
+
 void TestSessionIdentity()
 {
     var turnOne = JsonNode.Parse("""
@@ -839,6 +1281,70 @@ sealed class ManualTimeProvider(DateTimeOffset now) : TimeProvider
 }
 
 sealed record RecordedRequest(string Method, Uri? Uri, string? Authorization, string? ApiKey, string Body);
+
+sealed class StrictDeepSeekHandler : HttpMessageHandler
+{
+    public List<RecordedRequest> Requests { get; } = [];
+
+    protected override async Task<HttpResponseMessage> SendAsync(
+        HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        var body = request.Content is null
+            ? ""
+            : await request.Content.ReadAsStringAsync(cancellationToken);
+        Requests.Add(new RecordedRequest(
+            request.Method.Method,
+            request.RequestUri,
+            request.Headers.Authorization?.ToString(),
+            request.Headers.TryGetValues("x-api-key", out var apiKeys) ? string.Join(",", apiKeys) : null,
+            body));
+
+        var anthropic = request.RequestUri?.AbsolutePath.Contains("/anthropic/", StringComparison.OrdinalIgnoreCase) == true;
+        JsonObject? root = null;
+        try { root = JsonNode.Parse(body) as JsonObject; } catch (System.Text.Json.JsonException) { }
+        var toolsActive = root?["tools"] is JsonArray { Count: > 0 };
+        var thinkingDisabled = root?["thinking"]?["type"]?.GetValue<string>() == "disabled";
+        if (toolsActive && !thinkingDisabled && root?["messages"] is JsonArray messages)
+        {
+            foreach (var node in messages)
+            {
+                if (node is not JsonObject message ||
+                    message["role"]?.GetValue<string>() != "assistant") continue;
+                var missing = anthropic
+                    ? !(message["content"] is JsonArray content &&
+                        content.OfType<JsonObject>().Any(block =>
+                            block["type"]?.GetValue<string>() == "thinking" &&
+                            !string.IsNullOrWhiteSpace(block["thinking"]?.GetValue<string>())))
+                    : string.IsNullOrWhiteSpace(message["reasoning_content"]?.GetValue<string>());
+                if (!missing) continue;
+                var error = anthropic
+                    ? "The `content[].thinking` in the thinking mode must be passed back to the API."
+                    : "The `reasoning_content` in the thinking mode must be passed back to the API.";
+                var errorPayload = new JsonObject
+                {
+                    ["type"] = "error",
+                    ["error"] = new JsonObject
+                    {
+                        ["type"] = "invalid_request_error",
+                        ["message"] = error
+                    }
+                };
+                return new HttpResponseMessage(HttpStatusCode.BadRequest)
+                {
+                    Content = new StringContent(errorPayload.ToJsonString(), Encoding.UTF8, "application/json")
+                };
+            }
+        }
+
+        var okBody = anthropic
+            ? """{"id":"msg-ok","content":[{"type":"text","text":"ok"}]}"""
+            : """{"choices":[{"message":{"content":"ok"}}]}""";
+        return new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(okBody, Encoding.UTF8, "application/json")
+        };
+    }
+}
 
 sealed class RecordingHandler(Func<HttpResponseMessage> responder) : HttpMessageHandler
 {

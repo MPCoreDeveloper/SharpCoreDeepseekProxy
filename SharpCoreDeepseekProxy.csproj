@@ -14,6 +14,6 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Remove="tests/**/*.cs" />
-    <PackageReference Include="SharpCoreDB" Version="2.3.21" />
+    <PackageReference Include="SharpCoreDB" Version="2.3.24" />
   </ItemGroup>
 </Project>

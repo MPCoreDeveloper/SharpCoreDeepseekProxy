@@ -25,10 +25,15 @@ URL.
 
 - Transparent forwarding to `https://api.deepseek.com` for both protocols.
 - Restores OpenAI `reasoning_content` and Anthropic signed thinking blocks.
+- Detects assistant turns that are missing reasoning in thinking mode and falls
+  back to a placeholder (`REASONING_FALLBACK_MODE=placeholder`, the default) when
+  the cache has no entry, so DeepSeek no longer returns HTTP 400
+  `The content[].thinking in the thinking mode must be passed back to the API`.
 - Captures reasoning from regular JSON responses and from streamed SSE
   responses, including fragmented tool-call JSON.
 - Conversation-scoped storage: reasoning from one conversation is never
-  injected into another.
+  injected into another. Lookup uses tool-call IDs, canonical fingerprints and
+  reorder-stable FNV-1a hashes of assistant content plus tool-use IDs.
 - Conversation-aware retention: evicts whole idle conversations instead of
   cutting turns out of an active conversation.
 - Encrypted SharpCoreDB data store (AES-256-GCM at rest) with no native
@@ -36,7 +41,8 @@ URL.
 - `IHttpClientFactory`-managed HTTP client and a small `/stats` endpoint for
   cache visibility.
 - Production endpoints: `/healthz`, `/readyz`, `/metrics`, and structured
-  correlation/upstream logging.
+  correlation/upstream logging. `/metrics` exposes `reasoning_cache_hits_total`,
+  `reasoning_cache_misses_total`, and `reasoning_placeholders_injected_total`.
 
 ## Quick start
 
@@ -129,10 +135,12 @@ conversation state in one session.
 | `REASONING_DB_PATH` | `/data/reasoning.scdb` | SharpCoreDB database file. |
 | `REASONING_DB_PASSWORD` | derived from `DEEPSEEK_API_KEY` | Explicit encryption password for the database. |
 | `REASONING_MAX_MIB` | `64` | Logical budget in MiB for cached reasoning JSON. |
-| `REASONING_SESSION_TTL_HOURS` | `168` | Idle conversation retention in hours (default 7 days). |
+| `REASONING_SESSION_TTL_HOURS` | `24` | Idle conversation retention in hours (default 24 hours). |
 | `DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | Base URL for the DeepSeek Anthropic/OpenAI-compatible API. |
-| `REASONING_CACHE_TTL` | `168h` | Alias for cache idle TTL; accepts hours or a .NET duration. |
-| `REASONING_CACHE_MAX_ITEMS` | `10000` | Requested reasoning entry capacity; the SharpCoreDB byte budget remains authoritative. |
+| `REASONING_CACHE_TTL` | `24h` | Alias for cache idle TTL; accepts hours, `h`/`d`/`m`/`s` durations or a .NET duration. |
+| `REASONING_CACHE_MAX_ITEMS` | `10000` | Maximum cached reasoning entries across all sessions; least-recently-used sessions are evicted as a whole. |
+| `REASONING_FALLBACK_MODE` | `placeholder` | Cache-miss behavior: `placeholder` injects `{"type":"thinking","thinking":"(reasoning omitted)"}` (or `reasoning_content`), `strip` removes an offending assistant turn when no tool results depend on it, and `fail` returns a proxy-side 422 error. |
+| `REASONING_SWEEP_INTERVAL_SECONDS` | `300` | Background sweeper interval for expired sessions, LRU eviction and database compaction. |
 | `MODEL_MAP_JSON` | `{}` | JSON map of Copilot model names to DeepSeek model names. |
 | `UPSTREAM_TIMEOUT_SECONDS` | `120` | Hard upstream request/stream timeout. |
 | `MAX_TOKENS_CEILING` | `8192` | Maximum `max_tokens`/`max_completion_tokens` forwarded upstream. |
@@ -180,15 +188,30 @@ Retention is conversation-aware:
   evicted until usage fits. The conversation of the current request is never
   partially evicted; if it alone exceeds the budget it is kept intact with a
   warning.
-- Sessions idle longer than `REASONING_SESSION_TTL_HOURS` are removed.
+- Sessions idle longer than `REASONING_SESSION_TTL_HOURS` are removed, and the
+  cache is capped at `REASONING_CACHE_MAX_ITEMS` entries.
+- A background sweeper expires idle sessions, evicts over-limit sessions and
+  compacts the database while the proxy is idle.
 - SharpCoreDB is compacted (VACUUM) after deletions so disk space is reclaimed.
 
-Lookup within a session tries tool-call IDs, complete message fingerprints, and
-hashes of individual text blocks. If an Anthropic session identity changed, the
-proxy can recover a turn by a tool-use ID only when that ID maps to one cached
-session; duplicate or ambiguous IDs are never used across sessions. When a
-request with tools still has a cache miss, the proxy logs a warning and leaves
-the message unchanged. It does not inject an empty Anthropic `thinking` block.
+Lookup within a session tries tool-call IDs, complete message fingerprints,
+FNV-1a hashes of assistant content plus tool-use IDs, and hashes of individual
+text blocks. If an Anthropic session identity changed, the proxy can recover a
+turn by a tool-use ID only when that ID maps to one cached session; duplicate or
+ambiguous IDs are never used across sessions.
+
+Before forwarding, a detection pass logs every assistant turn that is missing
+reasoning in thinking mode with error category `REASONING_MISSING_DETECTED`.
+Cache hits log `REASONING_CACHE_HIT`. On a cache miss the proxy applies
+`REASONING_FALLBACK_MODE`:
+
+- `placeholder` (default) injects a placeholder thinking block / `reasoning_content`
+  (`(reasoning omitted)`) and logs `REASONING_PLACEHOLDER_INJECTED`. DeepSeek's
+  Anthropic endpoint accepts this placeholder without a signature.
+- `strip` removes the offending assistant turn when no tool result depends on
+  it; a turn with dependent tool results still receives a placeholder.
+- `fail` returns HTTP 422 with a clear `REASONING_MISSING_DETECTED` error
+  instead of forwarding a doomed request.
 
 SharpCoreDB uses a single-process database file. Run one proxy instance per
 database file; do not start multiple replicas against the same data volume.
@@ -202,8 +225,11 @@ dotnet run --project tests/SharpCoreDeepseekProxy.Tests.csproj
 
 The test project is a self-contained console test runner covering REST and SSE
 reasoning capture, both protocols, session isolation, session eviction and TTL,
-database reopen, wrong-password quarantine, and an end-to-end `ProxyService`
-test through `IHttpClientFactory`.
+entry-cap eviction, background sweeping, database reopen and schema upgrade,
+wrong-password quarantine, detection and placeholder injection modes, and an
+end-to-end `ProxyService` test through `IHttpClientFactory`, including a
+reproduction that replays a failing Anthropic request through the old behavior
+(HTTP 400) and the new backfill layer (HTTP 200).
 
 Build the container locally with:
 

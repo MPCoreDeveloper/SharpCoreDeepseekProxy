@@ -21,15 +21,17 @@ public sealed class ReasoningCache : IDisposable
         "INSERT INTO reasoning_blobs (session_id, payload) VALUES (@session_id, @payload) " +
         "ON CONFLICT(session_id) DO UPDATE SET payload = excluded.payload";
     private const string UpsertSessionSql =
-        "INSERT INTO reasoning_sessions (session_id, bytes, created_at, last_used) " +
-        "VALUES (@session_id, @bytes, @created_at, @last_used) " +
-        "ON CONFLICT(session_id) DO UPDATE SET bytes = excluded.bytes, last_used = excluded.last_used";
+        "INSERT INTO reasoning_sessions (session_id, bytes, entries, created_at, last_used) " +
+        "VALUES (@session_id, @bytes, @entries, @created_at, @last_used) " +
+        "ON CONFLICT(session_id) DO UPDATE SET bytes = excluded.bytes, entries = excluded.entries, last_used = excluded.last_used";
+    private const string UpdateSessionEntriesSql =
+        "UPDATE reasoning_sessions SET entries = @entries WHERE session_id = @session_id";
     private const string TouchSessionSql =
         "UPDATE reasoning_sessions SET last_used = @last_used WHERE session_id = @session_id";
     private const string SelectExpiredSql =
         "SELECT session_id FROM reasoning_sessions WHERE last_used < @cutoff AND session_id <> @current_session_id";
     private const string SelectEvictionCandidatesSql =
-        "SELECT session_id, bytes FROM reasoning_sessions WHERE session_id <> @current_session_id ORDER BY last_used ASC";
+        "SELECT session_id, bytes, entries FROM reasoning_sessions WHERE session_id <> @current_session_id ORDER BY last_used ASC";
     private const string DeleteBlobSql = "DELETE FROM reasoning_blobs WHERE session_id = @session_id";
     private const string DeleteSessionSql = "DELETE FROM reasoning_sessions WHERE session_id = @session_id";
 
@@ -39,8 +41,10 @@ public sealed class ReasoningCache : IDisposable
     private readonly IDatabase _db;
     private readonly object _gate = new();
     private readonly Dictionary<string, long> _sessionBytes = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, long> _sessionEntries = new(StringComparer.Ordinal);
     private readonly Dictionary<string, long> _lastTouchedMilliseconds = new(StringComparer.Ordinal);
     private long _totalBytes;
+    private long _totalEntries;
     private long _nextMaintenanceAtUnix;
     private long _nextBudgetWarningAtUnix;
     private long _restored;
@@ -55,6 +59,7 @@ public sealed class ReasoningCache : IDisposable
         ArgumentException.ThrowIfNullOrWhiteSpace(options.DatabasePath);
         ArgumentException.ThrowIfNullOrWhiteSpace(options.Password);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxTotalBytes);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxItems);
         if (options.SessionTtl <= TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(options), "SessionTtl must be positive.");
         if (options.MaintenanceInterval <= TimeSpan.Zero)
@@ -74,7 +79,11 @@ public sealed class ReasoningCache : IDisposable
         RunMaintenance(currentSessionId: null, force: true);
     }
 
-    public ReasoningRestoreResult Restore(JsonNode? request, string sessionId, ReasoningProtocol protocol)
+    public ReasoningRestoreResult Restore(
+        JsonNode? request,
+        string sessionId,
+        ReasoningProtocol protocol,
+        string? correlationId = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
         if (request is not JsonObject root || root["messages"] is not JsonArray messages)
@@ -83,7 +92,10 @@ public sealed class ReasoningCache : IDisposable
         lock (_gate)
         {
             ThrowIfDisposed();
-            var requiresReasoningReplay = root["tools"] is JsonArray { Count: > 0 } && !IsThinkingDisabled(root);
+            var model = GetString(root["model"]);
+            var requiresReasoningReplay =
+                ReasoningBackfill.IsThinkingReplayRequired(root, model) ||
+                (root["tools"] is JsonArray { Count: > 0 } && !IsThinkingDisabled(root));
             var state = LoadSession(sessionId);
             var restored = 0;
             var misses = 0;
@@ -123,7 +135,13 @@ public sealed class ReasoningCache : IDisposable
                     restoredThisMessage = RestoreOpenAi(state, message);
                 }
 
-                if (restoredThisMessage) restored++;
+                if (restoredThisMessage)
+                {
+                    restored++;
+                    _logger?.LogInformation(
+                        "REASONING_CACHE_HIT Restored cached reasoning for session {Session} protocol={Protocol} correlationId={CorrelationId}",
+                        ShortId(sessionId), protocol, correlationId ?? "");
+                }
                 else if (requiresReasoningReplay &&
                          (protocol != ReasoningProtocol.Anthropic ||
                           message["content"] is not JsonArray content ||
@@ -208,10 +226,21 @@ public sealed class ReasoningCache : IDisposable
                 _sessionBytes.Count,
                 _totalBytes,
                 _options.MaxTotalBytes,
+                _totalEntries,
+                _options.MaxItems,
                 _restored,
                 _cacheMisses,
                 _evictedSessions,
                 _expiredSessions);
+        }
+    }
+
+    public void Sweep()
+    {
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            RunMaintenance(currentSessionId: null, force: true);
         }
     }
 
@@ -285,10 +314,12 @@ public sealed class ReasoningCache : IDisposable
             CREATE TABLE IF NOT EXISTS reasoning_sessions (
                 session_id TEXT PRIMARY KEY,
                 bytes INTEGER NOT NULL,
+                entries INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL,
                 last_used INTEGER NOT NULL
             )
             """);
+        EnsureEntriesColumn();
         _db.ExecuteSQL("CREATE INDEX IF NOT EXISTS ix_reasoning_sessions_last_used ON reasoning_sessions (last_used)");
         _db.ExecuteSQL("""
             CREATE TABLE IF NOT EXISTS reasoning_blobs (
@@ -298,20 +329,77 @@ public sealed class ReasoningCache : IDisposable
             """);
     }
 
+    private void EnsureEntriesColumn()
+    {
+        try
+        {
+            _db.ExecuteQuery("SELECT entries FROM reasoning_sessions");
+            return;
+        }
+        catch (Exception)
+        {
+            // Older cache files predate the entries column; add it in place.
+        }
+
+        try
+        {
+            _db.ExecuteSQL("ALTER TABLE reasoning_sessions ADD COLUMN entries INTEGER NOT NULL DEFAULT 0");
+        }
+        catch (Exception exception)
+        {
+            _logger?.LogWarning(exception, "Could not add the entries column to the reasoning session table.");
+        }
+    }
+
     private void LoadSessionMetadata()
     {
-        foreach (var row in _db.ExecuteQuery("SELECT session_id, bytes FROM reasoning_sessions"))
+        List<Dictionary<string, object>> rows;
+        var hasEntriesColumn = true;
+        try
+        {
+            rows = _db.ExecuteQuery("SELECT session_id, bytes, entries FROM reasoning_sessions");
+        }
+        catch (Exception)
+        {
+            hasEntriesColumn = false;
+            rows = _db.ExecuteQuery("SELECT session_id, bytes FROM reasoning_sessions");
+        }
+
+        foreach (var row in rows)
         {
             if (row.TryGetValue("session_id", out var idValue) && idValue is string sessionId &&
                 row.TryGetValue("bytes", out var bytesValue))
             {
                 var bytes = Convert.ToInt64(bytesValue);
+                var entries = hasEntriesColumn && row.TryGetValue("entries", out var entriesValue)
+                    ? Convert.ToInt64(entriesValue)
+                    : 0;
+                if (entries == 0 && hasEntriesColumn)
+                {
+                    entries = LoadSession(sessionId).Entries.Count;
+                    if (entries > 0)
+                    {
+                        try
+                        {
+                            _db.ExecuteSQL(UpdateSessionEntriesSql,
+                                Parameters(("@entries", entries), ("@session_id", sessionId)));
+                        }
+                        catch (Exception exception)
+                        {
+                            _logger?.LogWarning(exception,
+                                "Could not backfill the entry count for cached session {Session}.", ShortId(sessionId));
+                        }
+                    }
+                }
                 _sessionBytes[sessionId] = bytes;
+                _sessionEntries[sessionId] = entries;
                 _totalBytes += bytes;
+                _totalEntries += entries;
             }
         }
-        _logger?.LogInformation("Opened reasoning database {Path} with {Sessions} session(s) and {Bytes} cached byte(s).",
-            _options.DatabasePath, _sessionBytes.Count, _totalBytes);
+        _logger?.LogInformation(
+            "Opened reasoning database {Path} with {Sessions} session(s), {Entries} cached entries and {Bytes} cached byte(s).",
+            _options.DatabasePath, _sessionBytes.Count, _totalEntries, _totalBytes);
     }
 
     private SessionState LoadSession(string sessionId)
@@ -340,13 +428,15 @@ public sealed class ReasoningCache : IDisposable
     {
         var json = JsonSerializer.Serialize(state);
         var bytes = Encoding.UTF8.GetByteCount(json);
+        var entries = state.Entries.Count;
         var now = NowUnixSeconds();
         _db.BeginStorageTransactionOnly();
         try
         {
             _db.ExecuteSQL(UpsertBlobSql, Parameters(("@session_id", sessionId), ("@payload", json)));
             _db.ExecuteSQL(UpsertSessionSql, Parameters(
-                ("@session_id", sessionId), ("@bytes", bytes), ("@created_at", now), ("@last_used", now)));
+                ("@session_id", sessionId), ("@bytes", bytes), ("@entries", entries),
+                ("@created_at", now), ("@last_used", now)));
             _db.CommitStorageTransaction();
         }
         catch
@@ -356,8 +446,11 @@ public sealed class ReasoningCache : IDisposable
         }
 
         if (_sessionBytes.TryGetValue(sessionId, out var previousBytes)) _totalBytes -= previousBytes;
+        if (_sessionEntries.TryGetValue(sessionId, out var previousEntries)) _totalEntries -= previousEntries;
         _sessionBytes[sessionId] = bytes;
+        _sessionEntries[sessionId] = entries;
         _totalBytes += bytes;
+        _totalEntries += entries;
         _lastTouchedMilliseconds[sessionId] = _options.TimeProvider.GetUtcNow().ToUnixTimeMilliseconds();
     }
 
@@ -396,17 +489,23 @@ public sealed class ReasoningCache : IDisposable
             }
         }
 
-        if (_totalBytes > _options.MaxTotalBytes)
+        if (_totalBytes > _options.MaxTotalBytes || _totalEntries > _options.MaxItems)
         {
             var candidates = _db.ExecuteQuery(SelectEvictionCandidatesSql, Parameters(
                 ("@current_session_id", currentSessionId ?? "")));
             var toEvict = new List<string>();
             var projectedBytes = _totalBytes;
+            var projectedEntries = _totalEntries;
             foreach (var row in candidates)
             {
-                if (projectedBytes <= _options.MaxTotalBytes) break;
-                toEvict.Add((string)row["session_id"]!);
+                if (projectedBytes <= _options.MaxTotalBytes && projectedEntries <= _options.MaxItems) break;
+                var candidateId = (string)row["session_id"]!;
+                toEvict.Add(candidateId);
                 projectedBytes -= Convert.ToInt64(row["bytes"]);
+                if (row.TryGetValue("entries", out var entriesValue) && entriesValue is not null)
+                    projectedEntries -= Convert.ToInt64(entriesValue);
+                else if (_sessionEntries.TryGetValue(candidateId, out var knownEntries))
+                    projectedEntries -= knownEntries;
             }
             if (toEvict.Count > 0)
             {
@@ -414,17 +513,18 @@ public sealed class ReasoningCache : IDisposable
                 _evictedSessions += toEvict.Count;
                 deletedAnything = true;
                 _logger?.LogWarning(
-                    "Reasoning cache exceeded its {MaxBytes} byte budget; evicted {Count} least-recently-used conversation session(s) as a whole.",
-                    _options.MaxTotalBytes, toEvict.Count);
+                    "Reasoning cache exceeded its limits ({MaxBytes} bytes / {MaxItems} entries); evicted {Count} least-recently-used conversation session(s) as a whole.",
+                    _options.MaxTotalBytes, _options.MaxItems, toEvict.Count);
             }
         }
 
-        if (_totalBytes > _options.MaxTotalBytes && now >= _nextBudgetWarningAtUnix)
+        if ((_totalBytes > _options.MaxTotalBytes || _totalEntries > _options.MaxItems) &&
+            now >= _nextBudgetWarningAtUnix)
         {
             _nextBudgetWarningAtUnix = now + 300;
             _logger?.LogWarning(
-                "The active conversation session exceeds the cache budget ({TotalBytes} > {MaxBytes} bytes); it is kept intact so reasoning context is not lost mid-conversation.",
-                _totalBytes, _options.MaxTotalBytes);
+                "The active conversation session exceeds the cache budget ({TotalBytes} > {MaxBytes} bytes or {TotalEntries} > {MaxItems} entries); it is kept intact so reasoning context is not lost mid-conversation.",
+                _totalBytes, _options.MaxTotalBytes, _totalEntries, _options.MaxItems);
         }
 
         if (deletedAnything) Vacuum();
@@ -453,6 +553,7 @@ public sealed class ReasoningCache : IDisposable
         foreach (var sessionId in sessionIds)
         {
             if (_sessionBytes.Remove(sessionId, out var bytes)) _totalBytes -= bytes;
+            if (_sessionEntries.Remove(sessionId, out var entries)) _totalEntries -= entries;
             _lastTouchedMilliseconds.Remove(sessionId);
         }
     }
@@ -479,6 +580,7 @@ public sealed class ReasoningCache : IDisposable
         foreach (var id in OpenAiToolIds(message))
             state.OpenAiByToolId[Hash(id)] = entryId;
         state.OpenAiByFingerprint[Hash(fingerprint)] = entryId;
+        state.OpenAiByFnv[ReasoningFingerprint.ForOpenAi(message)] = entryId;
         foreach (var text in TextValues(message["content"]))
             StoreTextHash(state, state.OpenAiByTextHash, Hash(text), entryId);
         return true;
@@ -497,6 +599,7 @@ public sealed class ReasoningCache : IDisposable
         foreach (var id in AnthropicToolIds(content))
             state.AnthropicByToolId[Hash(id)] = entryId;
         state.AnthropicByFingerprint[Hash(fingerprint)] = entryId;
+        state.AnthropicByFnv[ReasoningFingerprint.ForAnthropic(content)] = entryId;
         foreach (var text in AnthropicTextValues(content))
             StoreTextHash(state, state.AnthropicByTextHash, Hash(text), entryId);
         return true;
@@ -506,6 +609,7 @@ public sealed class ReasoningCache : IDisposable
     {
         var reasoning = FindByToolId(state, state.OpenAiByToolId, OpenAiToolIds(message)) ??
                         FindByIndex(state, state.OpenAiByFingerprint, Hash(OpenAiFingerprint(message))) ??
+                        FindByIndex(state, state.OpenAiByFnv, ReasoningFingerprint.ForOpenAi(message)) ??
                         FindTextHashValue(state, state.OpenAiByTextHash, TextValues(message["content"]));
         if (reasoning is null) return false;
         message["reasoning_content"] = reasoning;
@@ -515,6 +619,7 @@ public sealed class ReasoningCache : IDisposable
     private static string? FindAnthropic(SessionState state, JsonArray content) =>
         FindByToolId(state, state.AnthropicByToolId, AnthropicToolIds(content)) ??
         FindByIndex(state, state.AnthropicByFingerprint, Hash(AnthropicFingerprint(content))) ??
+        FindByIndex(state, state.AnthropicByFnv, ReasoningFingerprint.ForAnthropic(content)) ??
         FindTextHashValue(state, state.AnthropicByTextHash, AnthropicTextValues(content));
 
     private static bool RestoreAnthropic(JsonObject message, JsonArray content, string? serialized)
@@ -787,9 +892,11 @@ public sealed class ReasoningCache : IDisposable
         public Dictionary<string, string> Entries { get; set; } = new(StringComparer.Ordinal);
         public Dictionary<string, string> OpenAiByToolId { get; set; } = new(StringComparer.Ordinal);
         public Dictionary<string, string> OpenAiByFingerprint { get; set; } = new(StringComparer.Ordinal);
+        public Dictionary<string, string> OpenAiByFnv { get; set; } = new(StringComparer.Ordinal);
         public Dictionary<string, string> OpenAiByTextHash { get; set; } = new(StringComparer.Ordinal);
         public Dictionary<string, string> AnthropicByToolId { get; set; } = new(StringComparer.Ordinal);
         public Dictionary<string, string> AnthropicByFingerprint { get; set; } = new(StringComparer.Ordinal);
+        public Dictionary<string, string> AnthropicByFnv { get; set; } = new(StringComparer.Ordinal);
         public Dictionary<string, string> AnthropicByTextHash { get; set; } = new(StringComparer.Ordinal);
 
         public void Normalize()
@@ -797,9 +904,11 @@ public sealed class ReasoningCache : IDisposable
             Entries ??= new(StringComparer.Ordinal);
             OpenAiByToolId ??= new(StringComparer.Ordinal);
             OpenAiByFingerprint ??= new(StringComparer.Ordinal);
+            OpenAiByFnv ??= new(StringComparer.Ordinal);
             OpenAiByTextHash ??= new(StringComparer.Ordinal);
             AnthropicByToolId ??= new(StringComparer.Ordinal);
             AnthropicByFingerprint ??= new(StringComparer.Ordinal);
+            AnthropicByFnv ??= new(StringComparer.Ordinal);
             AnthropicByTextHash ??= new(StringComparer.Ordinal);
         }
     }
