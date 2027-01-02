@@ -19,8 +19,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set lowercase image name
-        run: echo "IMAGE_NAME=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/sharpcoredeepseekproxy" >> "$GITHUB_ENV"
+      - name: Set image names
+        run: |
+          {
+            echo "IMAGE_NAMES<<EOF"
+            echo "ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/sharpcoredeepseekproxy"
+            if [ -n "$DOCKERHUB_TOKEN" ]; then
+              echo "docker.io/possethsoftware/sharpcoredeepseekproxy"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_ENV"
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -49,9 +57,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: |
-            ${{ env.IMAGE_NAME }}
-            docker.io/possethsoftware/sharpcoredeepseekproxy
+          images: ${{ env.IMAGE_NAMES }}
           tags: |
             type=ref,event=branch
             type=ref,event=pr
