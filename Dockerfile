@@ -11,7 +11,7 @@ LABEL org.opencontainers.image.title="SharpCoreDeepseekProxy" \
       org.opencontainers.image.licenses="MIT"
 WORKDIR /app
 COPY --from=build /app/publish ./
-RUN mkdir -p /data && chown $APP_UID:$APP_UID /data
+RUN mkdir -p /data /logs && chown $APP_UID:$APP_UID /data /logs
 ENV ASPNETCORE_URLS=http://+:8787
 EXPOSE 8787
 USER $APP_UID

@@ -30,6 +30,8 @@ ReasoningCache CreateCache(
 try
 {
     await TestOpenAiRestoreAndIsolation();
+    TestProtocolNormalizer();
+    TestSseSanitizer();
     TestAnthropicRestoreAndNoForgedThinking();
     TestAnthropicRecoveryAfterCompaction();
     TestStreamingCaptures();
@@ -42,9 +44,59 @@ try
     await TestAnthropicProxyEndToEndAsync();
     Console.WriteLine("All reasoning proxy tests passed.");
 }
+
 finally
 {
     try { Directory.Delete(tempRoot, recursive: true); } catch (IOException) { }
+}
+
+void TestProtocolNormalizer()
+{
+    var configuration = new ConfigurationBuilder()
+        .AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["MAX_TOKENS_CEILING"] = "4096"
+        })
+        .Build();
+    var normalizer = new ProtocolNormalizer(configuration);
+    var request = JsonNode.Parse("""
+    {
+      "model": "gpt-5.4-mini",
+      "max_tokens": 20000,
+      "thinking": {"type":"adaptive","budget_tokens":1000},
+      "messages": [
+        {"role":"assistant","content":[
+          {"type":"text","text":"after"},
+          {"type":"tool_use","id":"tool-1","name":"lookup","input":{}},
+          {"type":"thinking","thinking":"reason"}
+        ]}
+      ]
+    }
+    """)!;
+    var result = normalizer.Normalize(request, anthropic: true);
+    Assert(result.Changes > 0, "The normalizer should report repaired fields.");
+    Assert(request["max_tokens"]!.GetValue<int>() == 4096,
+        "max_tokens should be clamped to the configured ceiling.");
+    Assert(request["thinking"]!["type"]!.GetValue<string>() == "enabled",
+        "Adaptive thinking should be downgraded instead of forwarded unchanged.");
+    var content = request["messages"]![0]!["content"]!.AsArray();
+    Assert(content[0]!["type"]!.GetValue<string>() == "thinking",
+        "Thinking/tool blocks should be reordered before text.");
+}
+
+void TestSseSanitizer()
+{
+    var sanitizer = new SseSanitizer();
+    var fragment = Encoding.UTF8.GetBytes(
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"partial\"}}\n\n");
+    var normalized = sanitizer.Push(fragment);
+    Assert(normalized.Contains("thinking_delta", StringComparison.Ordinal),
+        "SSE sanitizer should preserve valid delta events.");
+    var terminal = sanitizer.Complete(upstreamTruncated: false);
+    Assert(terminal.Contains("message_stop", StringComparison.Ordinal),
+        "SSE sanitizer should synthesize a terminal message_stop event.");
+    Assert(!sanitizer.Complete(upstreamTruncated: false).Contains("message_stop", StringComparison.Ordinal),
+        "A second completion should not emit duplicate terminal events.");
 }
 
 async Task TestOpenAiRestoreAndIsolation()

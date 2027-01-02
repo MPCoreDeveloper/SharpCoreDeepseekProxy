@@ -8,11 +8,25 @@ services:
       REASONING_DB_PASSWORD: ${REASONING_DB_PASSWORD:-}
       REASONING_MAX_MIB: ${REASONING_MAX_MIB:-64}
       REASONING_SESSION_TTL_HOURS: ${REASONING_SESSION_TTL_HOURS:-168}
+      DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-https://api.deepseek.com}
+      REASONING_CACHE_TTL: ${REASONING_CACHE_TTL:-168h}
+      REASONING_CACHE_MAX_ITEMS: ${REASONING_CACHE_MAX_ITEMS:-10000}
+      MODEL_MAP_JSON: ${MODEL_MAP_JSON:-{}}
+      UPSTREAM_TIMEOUT_SECONDS: ${UPSTREAM_TIMEOUT_SECONDS:-120}
+      MAX_TOKENS_CEILING: ${MAX_TOKENS_CEILING:-8192}
+      LOG_LEVEL: ${LOG_LEVEL:-Information}
+      METRICS_ENABLED: ${METRICS_ENABLED:-true}
+      CIRCUIT_BREAKER_FAILURE_THRESHOLD: ${CIRCUIT_BREAKER_FAILURE_THRESHOLD:-5}
+      CIRCUIT_BREAKER_OPEN_SECONDS: ${CIRCUIT_BREAKER_OPEN_SECONDS:-30}
     ports:
       - "127.0.0.1:8787:8787"
     restart: unless-stopped
     volumes:
       - reasoning-cache:/data
+      - proxy-logs:/logs
 
 volumes:
   reasoning-cache:
+    external: true
+    name: proxydeepseek_reasoning-cache
+  proxy-logs:
