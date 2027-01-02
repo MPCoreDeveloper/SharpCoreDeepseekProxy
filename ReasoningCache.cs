@@ -18,12 +18,10 @@ public sealed class ReasoningCache : IDisposable
         "JOIN reasoning_sessions s ON s.session_id = b.session_id " +
         "WHERE b.session_id <> @current_session_id AND s.last_used >= @cutoff";
     private const string UpsertBlobSql =
-        "INSERT INTO reasoning_blobs (session_id, payload) VALUES (@session_id, @payload) " +
-        "ON CONFLICT(session_id) DO UPDATE SET payload = excluded.payload";
+        "INSERT INTO reasoning_blobs (session_id, payload) VALUES (@session_id, @payload)";
     private const string UpsertSessionSql =
         "INSERT INTO reasoning_sessions (session_id, bytes, created_at, last_used) " +
-        "VALUES (@session_id, @bytes, @created_at, @last_used) " +
-        "ON CONFLICT(session_id) DO UPDATE SET bytes = excluded.bytes, last_used = excluded.last_used";
+        "VALUES (@session_id, @bytes, @created_at, @last_used)";
     private const string TouchSessionSql =
         "UPDATE reasoning_sessions SET last_used = @last_used WHERE session_id = @session_id";
     private const string SelectExpiredSql =
@@ -344,7 +342,11 @@ public sealed class ReasoningCache : IDisposable
         _db.BeginStorageTransactionOnly();
         try
         {
+            var blobParameters = Parameters(("@session_id", sessionId));
+            _db.ExecuteSQL("DELETE FROM reasoning_blobs WHERE session_id = @session_id", blobParameters);
             _db.ExecuteSQL(UpsertBlobSql, Parameters(("@session_id", sessionId), ("@payload", json)));
+            var sessionParameters = Parameters(("@session_id", sessionId));
+            _db.ExecuteSQL("DELETE FROM reasoning_sessions WHERE session_id = @session_id", sessionParameters);
             _db.ExecuteSQL(UpsertSessionSql, Parameters(
                 ("@session_id", sessionId), ("@bytes", bytes), ("@created_at", now), ("@last_used", now)));
             _db.CommitStorageTransaction();
