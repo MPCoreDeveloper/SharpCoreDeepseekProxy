@@ -34,10 +34,27 @@ if (!string.IsNullOrWhiteSpace(ttlHoursText))
         throw new InvalidOperationException("REASONING_SESSION_TTL_HOURS or REASONING_CACHE_TTL must be a positive duration or hour count.");
 }
 
-var timeoutSeconds = 120;
-if (!string.IsNullOrWhiteSpace(builder.Configuration["UPSTREAM_TIMEOUT_SECONDS"]) &&
-    (!int.TryParse(builder.Configuration["UPSTREAM_TIMEOUT_SECONDS"], out timeoutSeconds) || timeoutSeconds <= 0))
-    throw new InvalidOperationException("UPSTREAM_TIMEOUT_SECONDS must be a positive integer.");
+static int ParsePositiveSeconds(IConfiguration configuration, string name, int defaultValue)
+{
+    var text = configuration[name];
+    if (string.IsNullOrWhiteSpace(text)) return defaultValue;
+    if (!int.TryParse(text, out var value) || value <= 0)
+        throw new InvalidOperationException($"{name} must be a positive integer.");
+    return value;
+}
+
+var sseKeepaliveSeconds = ParsePositiveSeconds(builder.Configuration, "SSE_KEEPALIVE_INTERVAL_SECONDS", 15);
+var upstreamReadTimeoutSeconds = ParsePositiveSeconds(builder.Configuration, "UPSTREAM_READ_TIMEOUT_SECONDS", 600);
+var requestTimeoutSeconds = ParsePositiveSeconds(builder.Configuration, "REQUEST_TIMEOUT_SECONDS", 900);
+var connectTimeoutSeconds = ParsePositiveSeconds(builder.Configuration, "UPSTREAM_CONNECT_TIMEOUT_SECONDS", 15);
+var pooledLifetimeSeconds = ParsePositiveSeconds(builder.Configuration, "UPSTREAM_POOLED_CONNECTION_LIFETIME_SECONDS",
+    Math.Max(600, upstreamReadTimeoutSeconds));
+var idleConnectionTimeoutSeconds = ParsePositiveSeconds(builder.Configuration, "UPSTREAM_IDLE_CONNECTION_TIMEOUT_SECONDS",
+    Math.Max(600, upstreamReadTimeoutSeconds));
+if (pooledLifetimeSeconds < upstreamReadTimeoutSeconds)
+    throw new InvalidOperationException("UPSTREAM_POOLED_CONNECTION_LIFETIME_SECONDS must be at least UPSTREAM_READ_TIMEOUT_SECONDS.");
+if (idleConnectionTimeoutSeconds < upstreamReadTimeoutSeconds)
+    throw new InvalidOperationException("UPSTREAM_IDLE_CONNECTION_TIMEOUT_SECONDS must be at least UPSTREAM_READ_TIMEOUT_SECONDS.");
 
 var baseUrl = builder.Configuration["DEEPSEEK_BASE_URL"];
 if (string.IsNullOrWhiteSpace(baseUrl)) baseUrl = "https://api.deepseek.com";
@@ -58,9 +75,9 @@ builder.Services.AddHttpClient(ProxyService.HttpClientName, client =>
 .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
 {
     AutomaticDecompression = DecompressionMethods.All,
-    ConnectTimeout = TimeSpan.FromSeconds(15),
-    PooledConnectionLifetime = TimeSpan.FromMinutes(5),
-    PooledConnectionIdleTimeout = TimeSpan.FromMinutes(2)
+    ConnectTimeout = TimeSpan.FromSeconds(connectTimeoutSeconds),
+    PooledConnectionLifetime = TimeSpan.FromSeconds(pooledLifetimeSeconds),
+    PooledConnectionIdleTimeout = TimeSpan.FromSeconds(idleConnectionTimeoutSeconds)
 });
 
 builder.Services.AddSingleton<ProxyService>();
@@ -71,6 +88,10 @@ builder.Services.AddSingleton<CircuitBreaker>();
 builder.Services.AddSingleton<ReadyProbe>();
 
 var app = builder.Build();
+app.Logger.LogInformation(
+    "UPSTREAM_HTTP_CONFIG connectTimeoutSeconds={ConnectTimeoutSeconds} readTimeoutSeconds={ReadTimeoutSeconds} requestTimeoutSeconds={RequestTimeoutSeconds} sseKeepaliveSeconds={SseKeepaliveSeconds} pooledConnectionLifetimeSeconds={PooledLifetimeSeconds} idleConnectionTimeoutSeconds={IdleTimeoutSeconds}",
+    connectTimeoutSeconds, upstreamReadTimeoutSeconds, requestTimeoutSeconds, sseKeepaliveSeconds,
+    pooledLifetimeSeconds, idleConnectionTimeoutSeconds);
 app.Use(async (context, next) =>
 {
     var correlationId = context.Request.Headers["X-Correlation-ID"].FirstOrDefault();

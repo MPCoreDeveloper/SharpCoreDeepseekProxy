@@ -134,7 +134,16 @@ conversation state in one session.
 | `REASONING_CACHE_TTL` | `168h` | Alias for cache idle TTL; accepts hours or a .NET duration. |
 | `REASONING_CACHE_MAX_ITEMS` | `10000` | Requested reasoning entry capacity; the SharpCoreDB byte budget remains authoritative. |
 | `MODEL_MAP_JSON` | `{}` | JSON map of Copilot model names to DeepSeek model names. |
-| `UPSTREAM_TIMEOUT_SECONDS` | `120` | Hard upstream request/stream timeout. |
+| `UPSTREAM_TIMEOUT_SECONDS` | `600` | Legacy alias for the upstream read timeout. |
+| `UPSTREAM_CONNECT_TIMEOUT_SECONDS` | `15` | TCP connect timeout. |
+| `UPSTREAM_READ_TIMEOUT_SECONDS` | `600` | Time allowed between upstream bytes. |
+| `REQUEST_TIMEOUT_SECONDS` | `900` | Per-request wall-clock timeout. |
+| `SSE_KEEPALIVE_INTERVAL_SECONDS` | `15` | Sends `: keepalive` while upstream data is idle. |
+| `UPSTREAM_POOLED_CONNECTION_LIFETIME_SECONDS` | `600` | Minimum/normal pooled connection lifetime. |
+| `UPSTREAM_IDLE_CONNECTION_TIMEOUT_SECONDS` | `600` | Minimum/normal idle connection timeout. |
+| `PROXY_INTERNAL_RETRY_ENABLED` | `false` | Opt-in retry for safe GET/HEAD upstream requests only. |
+| `UPSTREAM_CIRCUIT_BREAKER_FAILURE_THRESHOLD` | `5` | Truncation/5xx failures opening the upstream circuit. |
+| `UPSTREAM_CIRCUIT_BREAKER_COOLDOWN_SECONDS` | `30` | Circuit cooldown after repeated upstream failures. |
 | `MAX_TOKENS_CEILING` | `8192` | Maximum `max_tokens`/`max_completion_tokens` forwarded upstream. |
 | `LOG_LEVEL` | `Information` | ASP.NET log level. |
 | `METRICS_ENABLED` | `true` | Enables the `/metrics` Prometheus endpoint. |

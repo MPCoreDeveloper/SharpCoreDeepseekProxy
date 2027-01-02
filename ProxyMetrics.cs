@@ -12,6 +12,22 @@ public sealed class ProxyMetrics
     private long _totalLatencyTicks;
     private long _latencySamples;
     private long _truncatedStreams;
+    private long _streamChunks;
+    private long _keepalivesSent;
+    private readonly SortedDictionary<double, long> _firstByteBuckets = new();
+    private readonly SortedDictionary<double, long> _streamDurationBuckets = new();
+    private double _firstByteSum;
+    private long _firstByteCount;
+    private double _streamDurationSum;
+    private long _streamDurationCount;
+
+    public ProxyMetrics()
+    {
+        foreach (var bucket in new[] { 1d, 5d, 15d, 30d, 60d, 120d, 300d, 600d, 900d })
+            _firstByteBuckets[bucket] = 0;
+        foreach (var bucket in new[] { 1d, 5d, 15d, 30d, 60d, 120d, 300d, 600d, 900d, 1800d })
+            _streamDurationBuckets[bucket] = 0;
+    }
 
     public void RecordRequest(int status, TimeSpan latency)
     {
@@ -34,6 +50,33 @@ public sealed class ProxyMetrics
     });
 
     public void RecordStreamTruncated() => lockMethod(_gate, () => _truncatedStreams++);
+
+    public void RecordFirstByte(TimeSpan latency)
+    {
+        lock (_gate)
+        {
+            var seconds = latency.TotalSeconds;
+            _firstByteSum += seconds;
+            _firstByteCount++;
+            foreach (var bucket in _firstByteBuckets.Keys.ToArray())
+                if (seconds <= bucket) _firstByteBuckets[bucket]++;
+        }
+    }
+
+    public void RecordStream(TimeSpan duration, long chunkCount)
+    {
+        lock (_gate)
+        {
+            var seconds = duration.TotalSeconds;
+            _streamDurationSum += seconds;
+            _streamDurationCount++;
+            _streamChunks += chunkCount;
+            foreach (var bucket in _streamDurationBuckets.Keys.ToArray())
+                if (seconds <= bucket) _streamDurationBuckets[bucket]++;
+        }
+    }
+
+    public void RecordKeepalive() => lockMethod(_gate, () => _keepalivesSent++);
 
     public string Render()
     {
@@ -63,8 +106,36 @@ public sealed class ProxyMetrics
             builder.AppendLine("# HELP proxy_stream_truncated_total Streams terminated by truncation.");
             builder.AppendLine("# TYPE proxy_stream_truncated_total counter");
             builder.AppendLine($"proxy_stream_truncated_total {_truncatedStreams}");
+            AppendHistogram(builder, "proxy_first_byte_latency_seconds",
+                "Time from upstream request send to first upstream byte.", _firstByteBuckets,
+                _firstByteSum, _firstByteCount);
+            AppendHistogram(builder, "proxy_stream_duration_seconds",
+                "Total upstream-to-proxy stream duration.", _streamDurationBuckets,
+                _streamDurationSum, _streamDurationCount);
+            builder.AppendLine("# HELP proxy_stream_chunks_total Upstream stream chunks received.");
+            builder.AppendLine("# TYPE proxy_stream_chunks_total counter");
+            builder.AppendLine($"proxy_stream_chunks_total {_streamChunks}");
+            builder.AppendLine("# HELP proxy_keepalives_sent_total SSE keepalive comments sent.");
+            builder.AppendLine("# TYPE proxy_keepalives_sent_total counter");
+            builder.AppendLine($"proxy_keepalives_sent_total {_keepalivesSent}");
         }
         return builder.ToString();
+    }
+
+    private static void AppendHistogram(StringBuilder builder, string name, string help,
+        SortedDictionary<double, long> buckets, double sum, long count)
+    {
+        builder.AppendLine($"# HELP {name} {help}");
+        builder.AppendLine($"# TYPE {name} histogram");
+        long cumulative = 0;
+        foreach (var bucket in buckets)
+        {
+            cumulative += bucket.Value;
+            builder.AppendLine($"{name}_bucket{{le=\"{bucket.Key:R}\"}} {cumulative}");
+        }
+        builder.AppendLine($"{name}_bucket{{le=\"+Inf\"}} {count}");
+        builder.AppendLine($"{name}_sum {sum:R}");
+        builder.AppendLine($"{name}_count {count}");
     }
 
     private static void lockMethod(object gate, Action action) { lock (gate) action(); }

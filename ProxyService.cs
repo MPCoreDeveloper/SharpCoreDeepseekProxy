@@ -28,7 +28,10 @@ public sealed class ProxyService
     private readonly ModelMapper _modelMapper;
     private readonly ProxyMetrics _metrics;
     private readonly CircuitBreaker _circuitBreaker;
-    private readonly int _timeoutSeconds;
+    private readonly int _upstreamReadTimeoutSeconds;
+    private readonly int _requestTimeoutSeconds;
+    private readonly int _sseKeepaliveSeconds;
+    private readonly bool _internalRetryEnabled;
 
     public ProxyService(
         IHttpClientFactory httpClientFactory,
@@ -50,8 +53,12 @@ public sealed class ProxyService
         _circuitBreaker = circuitBreaker ?? new CircuitBreaker(configuration);
         var baseUrl = configuration["DEEPSEEK_BASE_URL"];
         _upstreamBase = new Uri(string.IsNullOrWhiteSpace(baseUrl) ? "https://api.deepseek.com/" : baseUrl.TrimEnd('/') + "/");
-        _timeoutSeconds = int.TryParse(configuration["UPSTREAM_TIMEOUT_SECONDS"], out var seconds) && seconds > 0
-            ? seconds : 120;
+        _upstreamReadTimeoutSeconds = ParsePositiveSeconds(configuration["UPSTREAM_READ_TIMEOUT_SECONDS"],
+            ParsePositiveSeconds(configuration["UPSTREAM_TIMEOUT_SECONDS"], 600));
+        _requestTimeoutSeconds = ParsePositiveSeconds(configuration["REQUEST_TIMEOUT_SECONDS"], 900);
+        _sseKeepaliveSeconds = ParsePositiveSeconds(configuration["SSE_KEEPALIVE_INTERVAL_SECONDS"], 15);
+        bool.TryParse(configuration["PROXY_INTERNAL_RETRY_ENABLED"], out var internalRetryEnabled);
+        _internalRetryEnabled = internalRetryEnabled;
     }
 
     public async Task ForwardAsync(HttpContext context)
@@ -128,22 +135,39 @@ public sealed class ProxyService
         else outgoing.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
 
         using var client = _httpClientFactory.CreateClient(HttpClientName);
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted);
-        timeout.CancelAfter(TimeSpan.FromSeconds(_timeoutSeconds));
+        using var requestTimeout = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted);
+        requestTimeout.CancelAfter(TimeSpan.FromSeconds(_requestTimeoutSeconds));
+        using var readTimeout = CancellationTokenSource.CreateLinkedTokenSource(requestTimeout.Token);
+        readTimeout.CancelAfter(TimeSpan.FromSeconds(_upstreamReadTimeoutSeconds));
+        var stage = "connecting";
+        var requestSent = Stopwatch.StartNew();
+        var bytesReceived = 0L;
+        var chunkCount = 0L;
+        var keepaliveCount = 0L;
+        var lastChunk = Stopwatch.StartNew();
+        TimeSpan? timeToFirstByte = null;
+        var outputGate = new SemaphoreSlim(1, 1);
         HttpResponseMessage? upstream = null;
         SseSanitizer? sanitizer = null;
         var streamTruncated = false;
+        Task? keepaliveTask = null;
+        using var keepaliveStop = new CancellationTokenSource();
         try
         {
             if (_circuitBreaker.IsOpen)
             {
                 _metrics.RecordError("UPSTREAM_CIRCUIT_OPEN");
-                await WriteError(context, StatusCodes.Status503ServiceUnavailable,
-                    "The upstream circuit breaker is open.");
+                context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+                context.Response.ContentType = "application/json; charset=utf-8";
+                await JsonSerializer.SerializeAsync(context.Response.Body,
+                    new { error = "The upstream circuit breaker is open; DeepSeek was unstable and retries are cooling down." },
+                    cancellationToken: context.RequestAborted);
                 return;
             }
 
-            upstream = await SendWithOptionalRetryAsync(client, outgoing, timeout.Token);
+            stage = "connecting";
+            upstream = await SendWithOptionalRetryAsync(client, outgoing, requestTimeout.Token,
+                _internalRetryEnabled);
             if ((int)upstream.StatusCode >= 500 || upstream.StatusCode == HttpStatusCode.TooManyRequests)
                 _circuitBreaker.RecordFailure();
             else
@@ -161,7 +185,7 @@ public sealed class ProxyService
             }
             context.Response.StatusCode = (int)upstream.StatusCode;
             CopyResponseHeaders(upstream, context.Response);
-            await using var stream = await upstream.Content.ReadAsStreamAsync(timeout.Token);
+            await using var stream = await upstream.Content.ReadAsStreamAsync(requestTimeout.Token);
 
             var eventStream = upstream.Content.Headers.ContentType?.MediaType?
                 .Equals("text/event-stream", StringComparison.OrdinalIgnoreCase) == true;
@@ -174,8 +198,46 @@ public sealed class ProxyService
             var capturedBytes = 0;
             var buffer = new byte[81920];
             int read;
-            while ((read = await stream.ReadAsync(buffer, timeout.Token)) > 0)
+            keepaliveTask = eventStream
+                ? Task.Run(async () =>
+                {
+                    while (!keepaliveStop.IsCancellationRequested)
+                    {
+                        await Task.Delay(TimeSpan.FromSeconds(_sseKeepaliveSeconds), keepaliveStop.Token);
+                        await outputGate.WaitAsync(keepaliveStop.Token);
+                        try
+                        {
+                            var idleSeconds = lastChunk.Elapsed.TotalSeconds;
+                            if (idleSeconds >= _sseKeepaliveSeconds)
+                            {
+                                await context.Response.Body.WriteAsync(
+                                    Encoding.UTF8.GetBytes(": keepalive\n\n"),
+                                    keepaliveStop.Token);
+                                await context.Response.Body.FlushAsync(keepaliveStop.Token);
+                                keepaliveCount++;
+                                _metrics.RecordKeepalive();
+                                _logger.LogInformation(
+                                    "SSE_KEEPALIVE_SENT correlationId={CorrelationId} keepaliveCount={KeepaliveCount}",
+                                    correlationId, keepaliveCount);
+                            }
+                        }
+                        finally { outputGate.Release(); }
+                    }
+                })
+                : null;
+
+            while ((read = await stream.ReadAsync(buffer, readTimeout.Token)) > 0)
             {
+                bytesReceived += read;
+                chunkCount++;
+                lastChunk.Restart();
+                readTimeout.CancelAfter(TimeSpan.FromSeconds(_upstreamReadTimeoutSeconds));
+                if (timeToFirstByte is null)
+                {
+                    timeToFirstByte = requestSent.Elapsed;
+                    stage = "streaming";
+                    _metrics.RecordFirstByte(timeToFirstByte.Value);
+                }
                 collector?.Push(buffer.AsSpan(0, read));
                 if (captureJson)
                 {
@@ -189,21 +251,40 @@ public sealed class ProxyService
                         _logger.LogWarning("DeepSeek response exceeded the cache-capture limit; reasoning was not cached.");
                     }
                 }
-                var normalized = sanitizer?.Push(buffer.AsSpan(0, read));
-                if (normalized is { Length: > 0 })
-                    await context.Response.Body.WriteAsync(Encoding.UTF8.GetBytes(normalized),
-                        timeout.Token);
-                else if (sanitizer is null)
-                    await context.Response.Body.WriteAsync(buffer.AsMemory(0, read), timeout.Token);
-                await context.Response.Body.FlushAsync(context.RequestAborted);
+                var output = sanitizer?.Push(buffer.AsSpan(0, read));
+                await outputGate.WaitAsync(requestTimeout.Token);
+                try
+                {
+                    if (output is { Length: > 0 })
+                        await context.Response.Body.WriteAsync(Encoding.UTF8.GetBytes(output),
+                            requestTimeout.Token);
+                    else if (sanitizer is null)
+                        await context.Response.Body.WriteAsync(buffer.AsMemory(0, read), requestTimeout.Token);
+                    await context.Response.Body.FlushAsync(context.RequestAborted);
+                }
+                finally { outputGate.Release(); }
             }
 
             collector?.Complete();
             if (sanitizer is not null)
             {
-                var terminal = sanitizer.Complete(upstreamTruncated: false);
+                if (!sanitizer.MessageStopSeen)
+                {
+                    streamTruncated = true;
+                    _circuitBreaker.RecordTruncation();
+                }
+                var terminal = sanitizer.Complete(upstreamTruncated: streamTruncated);
                 if (terminal.Length > 0)
-                    await context.Response.Body.WriteAsync(Encoding.UTF8.GetBytes(terminal), timeout.Token);
+                {
+                    await outputGate.WaitAsync(requestTimeout.Token);
+                    try
+                    {
+                        await context.Response.Body.WriteAsync(Encoding.UTF8.GetBytes(terminal),
+                            requestTimeout.Token);
+                        await context.Response.Body.FlushAsync(context.RequestAborted);
+                    }
+                    finally { outputGate.Release(); }
+                }
             }
             if (captureJson && capture.Length > 0)
             {
@@ -222,33 +303,81 @@ public sealed class ProxyService
         catch (OperationCanceledException exception)
         {
             streamTruncated = true;
-            _metrics.RecordError("UPSTREAM_TIMEOUT");
-            _logger.LogError(exception, "UPSTREAM_TIMEOUT Hard request timeout correlationId={CorrelationId}", correlationId);
-            if (!context.Response.HasStarted)
-                await WriteError(context, StatusCodes.Status504GatewayTimeout,
-                    "Timed out connecting to the DeepSeek API.");
+            var elapsed = stopwatch.Elapsed;
+            if (requestTimeout.IsCancellationRequested && !context.RequestAborted.IsCancellationRequested)
+            {
+                stage = readTimeout.IsCancellationRequested && timeToFirstByte is not null
+                    ? "streaming" : timeToFirstByte is null ? "waiting-first-byte" : "streaming";
+                _metrics.RecordError("REQUEST_TIMEOUT_EXCEEDED");
+                _logger.LogError(exception,
+                    "REQUEST_TIMEOUT_EXCEEDED correlationId={CorrelationId} elapsedMs={ElapsedMs} stage={Stage}",
+                    correlationId, elapsed.TotalMilliseconds, stage);
+                if (!context.Response.HasStarted)
+                    await WriteError(context, StatusCodes.Status504GatewayTimeout,
+                        "The upstream request exceeded the proxy wall-clock timeout.");
+            }
+            else
+            {
+                _metrics.RecordError("UPSTREAM_READ_TIMEOUT");
+                _logger.LogError(exception,
+                    "UPSTREAM_READ_TIMEOUT correlationId={CorrelationId} elapsedMs={ElapsedMs} stage={Stage}",
+                    correlationId, elapsed.TotalMilliseconds, stage);
+            }
+            _circuitBreaker.RecordTruncation();
         }
         catch (HttpRequestException exception)
         {
             streamTruncated = context.Response.HasStarted;
-            _metrics.RecordError("UPSTREAM_UNREACHABLE");
-            _logger.LogError(exception, "UPSTREAM_UNREACHABLE Could not reach the DeepSeek API correlationId={CorrelationId}", correlationId);
+            if (streamTruncated)
+            {
+                _circuitBreaker.RecordTruncation();
+                _metrics.RecordError("STREAM_TRUNCATED_UPSTREAM");
+            }
+            else
+            {
+                _metrics.RecordError("UPSTREAM_UNREACHABLE");
+                _logger.LogError(exception, "UPSTREAM_UNREACHABLE Could not reach the DeepSeek API correlationId={CorrelationId}", correlationId);
+            }
             if (!context.Response.HasStarted)
                 await WriteError(context, StatusCodes.Status502BadGateway,
                     "Could not reach the DeepSeek API.");
         }
         finally
         {
+            keepaliveStop.Cancel();
+            if (keepaliveTask is not null)
+            {
+                try { await keepaliveTask.WaitAsync(TimeSpan.FromSeconds(1)); }
+                catch (OperationCanceledException) { }
+                catch (TimeoutException) { }
+            }
             if (streamTruncated && sanitizer is not null)
             {
-                var terminal = sanitizer.Complete(upstreamTruncated: true);
+                var terminal = sanitizer.Complete(upstreamTruncated: true,
+                    "Upstream stream was cut off before message_stop");
                 if (terminal.Length > 0)
-                    await context.Response.Body.WriteAsync(Encoding.UTF8.GetBytes(terminal));
-                await context.Response.Body.FlushAsync();
+                {
+                    await outputGate.WaitAsync();
+                    try
+                    {
+                        await context.Response.Body.WriteAsync(Encoding.UTF8.GetBytes(terminal),
+                            context.RequestAborted);
+                        await context.Response.Body.FlushAsync(context.RequestAborted);
+                    }
+                    finally { outputGate.Release(); }
+                }
                 _metrics.RecordStreamTruncated();
-                _metrics.RecordError("STREAM_TRUNCATED");
-                _logger.LogWarning("STREAM_TRUNCATED Emitted clean terminal SSE events correlationId={CorrelationId}", correlationId);
+                _metrics.RecordError("STREAM_TRUNCATED_UPSTREAM");
+                _logger.LogWarning(
+                    "STREAM_TRUNCATED_UPSTREAM correlationId={CorrelationId} bytesReceived={BytesReceived} chunkCount={ChunkCount} timeSinceLastChunkMs={TimeSinceLastChunkMs}",
+                    correlationId, bytesReceived, chunkCount, lastChunk.Elapsed.TotalMilliseconds);
             }
+            var totalStreamDuration = stopwatch.Elapsed;
+            _metrics.RecordStream(totalStreamDuration, chunkCount);
+            _logger.LogInformation(
+                "STREAM_METRICS correlationId={CorrelationId} timeToFirstByteMs={TimeToFirstByteMs} totalStreamDurationMs={TotalStreamDurationMs} chunkCount={ChunkCount} keepaliveCount={KeepaliveCount}",
+                correlationId, timeToFirstByte?.TotalMilliseconds ?? -1,
+                totalStreamDuration.TotalMilliseconds, chunkCount, keepaliveCount);
             _metrics.RecordRequest(context.Response.StatusCode == 0 ? 200 : context.Response.StatusCode, stopwatch.Elapsed);
             upstream?.Dispose();
         }
@@ -261,8 +390,12 @@ public sealed class ProxyService
         sessionId.Length <= 8 ? sessionId : sessionId[..8];
 
     private static async Task<HttpResponseMessage> SendWithOptionalRetryAsync(
-        HttpClient client, HttpRequestMessage request, CancellationToken cancellationToken)
+        HttpClient client, HttpRequestMessage request, CancellationToken cancellationToken,
+        bool internalRetryEnabled)
     {
+        if (!internalRetryEnabled)
+            return await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+
         for (var attempt = 0; attempt < 3; attempt++)
         {
             var response = await client.SendAsync(request,
@@ -294,6 +427,9 @@ public sealed class ProxyService
         }
         return output.ToArray();
     }
+
+    private static int ParsePositiveSeconds(string? text, int defaultValue) =>
+        int.TryParse(text, out var value) && value > 0 ? value : defaultValue;
 
     private static void CopyRequestHeaders(HttpRequest source, HttpRequestMessage target)
     {

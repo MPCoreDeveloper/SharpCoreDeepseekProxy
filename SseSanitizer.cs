@@ -12,6 +12,8 @@ public sealed class SseSanitizer
     private bool _messageStopSeen;
     private bool _terminalEmitted;
 
+    public bool MessageStopSeen => _messageStopSeen;
+
     public string Push(ReadOnlySpan<byte> bytes)
     {
         var chars = new char[Encoding.UTF8.GetMaxCharCount(bytes.Length)];
@@ -20,7 +22,7 @@ public sealed class SseSanitizer
         return ParseAvailable();
     }
 
-    public string Complete(bool upstreamTruncated)
+    public string Complete(bool upstreamTruncated, string? truncationMessage = null)
     {
         var chars = new char[4];
         var count = _decoder.GetChars(ReadOnlySpan<byte>.Empty, chars, flush: true);
@@ -30,6 +32,12 @@ public sealed class SseSanitizer
         {
             if (!_messageStartSeen)
                 output += "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"proxy-truncated\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"unknown\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\n";
+            if (upstreamTruncated)
+            {
+                var message = truncationMessage ?? "Upstream stream truncated before message_stop";
+                var escaped = JsonSerializer.Serialize(message);
+                output += $"event: error\ndata: {{\"type\":\"error\",\"error\":{{\"type\":\"api_error\",\"message\":{escaped}}}}}\n\n";
+            }
             output += "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
             _terminalEmitted = true;
             _messageStopSeen = true;

@@ -42,6 +42,7 @@ try
     TestSessionIdentity();
     await TestProxyEndToEndAsync();
     await TestAnthropicProxyEndToEndAsync();
+    await TestSseKeepaliveAfterDelayedFirstChunkAsync();
     Console.WriteLine("All reasoning proxy tests passed.");
 }
 
@@ -811,6 +812,48 @@ async Task TestAnthropicProxyEndToEndAsync()
         "Anthropic requests should use the Anthropic endpoint and the configured API key.");
 }
 
+async Task TestSseKeepaliveAfterDelayedFirstChunkAsync()
+{
+    using var cache = CreateCache();
+    var handler = new RecordingHandler(() => new HttpResponseMessage(HttpStatusCode.OK)
+    {
+        Content = new StreamContent(new DelayedFirstChunkStream(
+            TimeSpan.FromSeconds(90),
+            [
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg-keepalive\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"deepseek\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\n",
+                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+            ]))
+        {
+            Headers = { ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("text/event-stream") }
+        }
+    });
+    var factory = new StubHttpClientFactory(handler);
+    var configuration = new ConfigurationBuilder()
+        .AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["DEEPSEEK_API_KEY"] = "test-key",
+            ["SSE_KEEPALIVE_INTERVAL_SECONDS"] = "1",
+            ["UPSTREAM_READ_TIMEOUT_SECONDS"] = "600",
+            ["REQUEST_TIMEOUT_SECONDS"] = "900"
+        })
+        .Build();
+    var proxy = new ProxyService(factory, cache, configuration, NullLogger<ProxyService>.Instance);
+
+    var body = """
+    {"model":"deepseek-v4-pro","max_tokens":1000,"messages":[{"role":"user","content":"wait 90 seconds"}]}
+    """;
+    var result = await SendAsync(proxy, "/anthropic/v1/messages", body);
+
+    Assert(result.Status == 200 &&
+           result.Body.Contains(": keepalive\n\n", StringComparison.Ordinal),
+        "A 90-second first-chunk delay should produce SSE keepalives before the full response.");
+    Assert(result.Body.Contains("\"type\":\"message_stop\"", StringComparison.Ordinal),
+        "The delayed upstream response should complete normally with message_stop.");
+    Assert(result.Body.Split(": keepalive\n\n", StringSplitOptions.None).Length - 1 >= 89,
+        "The keepalive timer should emit comments throughout the 90-second idle period.");
+}
+
 async Task<(int Status, string Body)> SendAsync(ProxyService proxy, string path, string json)
 {
     var bytes = Encoding.UTF8.GetBytes(json);
@@ -839,6 +882,71 @@ sealed class ManualTimeProvider(DateTimeOffset now) : TimeProvider
 }
 
 sealed record RecordedRequest(string Method, Uri? Uri, string? Authorization, string? ApiKey, string Body);
+
+sealed class DelayedFirstChunkStream : Stream
+{
+    private readonly TimeSpan _firstChunkDelay;
+    private readonly Queue<byte[]> _chunks;
+    private byte[]? _current;
+    private int _currentOffset;
+    private bool _delayed;
+
+    public DelayedFirstChunkStream(TimeSpan firstChunkDelay, IEnumerable<string> chunks)
+    {
+        _firstChunkDelay = firstChunkDelay;
+        _chunks = new Queue<byte[]>(chunks.Select(Encoding.UTF8.GetBytes));
+    }
+
+    public override bool CanRead => true;
+    public override bool CanSeek => false;
+    public override bool CanWrite => false;
+    public override long Length => throw new NotSupportedException();
+    public override long Position
+    {
+        get => throw new NotSupportedException();
+        set => throw new NotSupportedException();
+    }
+
+    public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        if (!_delayed)
+        {
+            _delayed = true;
+            await Task.Delay(_firstChunkDelay, cancellationToken);
+        }
+        return ReadBuffer(buffer.Span);
+    }
+
+    public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+        ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+    public override int Read(byte[] buffer, int offset, int count) =>
+        ReadBuffer(buffer.AsSpan(offset, count));
+
+    private int ReadBuffer(Span<byte> buffer)
+    {
+        if (_current is null)
+        {
+            if (_chunks.Count == 0) return 0;
+            _current = _chunks.Dequeue();
+            _currentOffset = 0;
+        }
+        var count = Math.Min(buffer.Length, _current.Length - _currentOffset);
+        _current.AsSpan(_currentOffset, count).CopyTo(buffer);
+        _currentOffset += count;
+        if (_currentOffset == _current.Length)
+        {
+            _current = null;
+            _currentOffset = 0;
+        }
+        return count;
+    }
+
+    public override void Flush() { }
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+    public override void SetLength(long value) => throw new NotSupportedException();
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+}
 
 sealed class RecordingHandler(Func<HttpResponseMessage> responder) : HttpMessageHandler
 {
