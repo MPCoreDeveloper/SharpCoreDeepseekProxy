@@ -42,10 +42,10 @@ URL.
 
 ### Docker image
 
-The image is published to Docker Hub and GHCR:
+The image is published to GitHub Container Registry (GHCR):
 
 ```powershell
-docker pull possethsoftware/sharpcoredeepseekproxy:latest
+docker pull ghcr.io/mpcoredeveloper/sharpcoredeepseekproxy:latest
 ```
 
 Pull and run the published image:
@@ -216,7 +216,11 @@ docker build -t sharpcoredeepseekproxy:local .
 The workflows in `.github/workflows` run the build and tests on every push and
 pull request, and publish multi-platform (`linux/amd64`, `linux/arm64`) images
 to `ghcr.io/<owner>/sharpcoredeepseekproxy` on pushes to `main` and version tags
-(`v1.0.0`, `v1.1.0`, ...). After the first publication, set the GHCR package
+(`v1.0.0`, `v1.1.0`, ...). If the repository secret `DOCKERHUB_TOKEN` is
+configured with a Docker Hub access token that has read/write permission, those
+runs also publish to `docker.io/possethsoftware/sharpcoredeepseekproxy`.
+Without the secret, Docker Hub is skipped so the build does not attempt an
+unauthenticated push. After the first publication, set the GHCR package
 visibility to public in the repository's package settings so others can pull
 the image.
 
