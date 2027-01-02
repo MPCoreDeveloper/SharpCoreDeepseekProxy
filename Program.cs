@@ -24,9 +24,23 @@ if (!string.IsNullOrWhiteSpace(maxMiBText) &&
 
 var ttlHours = 168d;
 var ttlHoursText = builder.Configuration["REASONING_SESSION_TTL_HOURS"];
-if (!string.IsNullOrWhiteSpace(ttlHoursText) &&
-    (!double.TryParse(ttlHoursText, NumberStyles.Float, CultureInfo.InvariantCulture, out ttlHours) || ttlHours <= 0))
-    throw new InvalidOperationException("REASONING_SESSION_TTL_HOURS must be a positive number.");
+if (string.IsNullOrWhiteSpace(ttlHoursText))
+    ttlHoursText = builder.Configuration["REASONING_CACHE_TTL"];
+if (!string.IsNullOrWhiteSpace(ttlHoursText))
+{
+    if (TimeSpan.TryParse(ttlHoursText, CultureInfo.InvariantCulture, out var ttl) && ttl > TimeSpan.Zero)
+        ttlHours = ttl.TotalHours;
+    else if (!double.TryParse(ttlHoursText, NumberStyles.Float, CultureInfo.InvariantCulture, out ttlHours) || ttlHours <= 0)
+        throw new InvalidOperationException("REASONING_SESSION_TTL_HOURS or REASONING_CACHE_TTL must be a positive duration or hour count.");
+}
+
+var timeoutSeconds = 120;
+if (!string.IsNullOrWhiteSpace(builder.Configuration["UPSTREAM_TIMEOUT_SECONDS"]) &&
+    (!int.TryParse(builder.Configuration["UPSTREAM_TIMEOUT_SECONDS"], out timeoutSeconds) || timeoutSeconds <= 0))
+    throw new InvalidOperationException("UPSTREAM_TIMEOUT_SECONDS must be a positive integer.");
+
+var baseUrl = builder.Configuration["DEEPSEEK_BASE_URL"];
+if (string.IsNullOrWhiteSpace(baseUrl)) baseUrl = "https://api.deepseek.com";
 
 builder.Services.AddSingleton(_ => new ReasoningCache(new ReasoningCacheOptions
 {
@@ -39,6 +53,7 @@ builder.Services.AddSingleton(_ => new ReasoningCache(new ReasoningCacheOptions
 builder.Services.AddHttpClient(ProxyService.HttpClientName, client =>
 {
     client.Timeout = Timeout.InfiniteTimeSpan;
+    client.BaseAddress = new Uri(baseUrl.TrimEnd('/') + "/");
 })
 .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
 {
@@ -49,10 +64,36 @@ builder.Services.AddHttpClient(ProxyService.HttpClientName, client =>
 });
 
 builder.Services.AddSingleton<ProxyService>();
+builder.Services.AddSingleton<ProtocolNormalizer>();
+builder.Services.AddSingleton<ModelMapper>();
+builder.Services.AddSingleton<ProxyMetrics>();
+builder.Services.AddSingleton<CircuitBreaker>();
+builder.Services.AddSingleton<ReadyProbe>();
 
 var app = builder.Build();
+app.Use(async (context, next) =>
+{
+    var correlationId = context.Request.Headers["X-Correlation-ID"].FirstOrDefault();
+    if (string.IsNullOrWhiteSpace(correlationId))
+        correlationId = Guid.NewGuid().ToString("N");
+    context.Items["CorrelationId"] = correlationId;
+    context.Response.Headers["X-Correlation-ID"] = correlationId;
+    await next();
+});
+
+app.MapGet("/healthz", () => Results.Json(new { status = "ok" }));
 app.MapGet("/health", () => Results.Json(new { status = "ok" }));
-app.MapGet("/stats", (ReasoningCache cache) => Results.Json(cache.GetStats()));
+app.MapGet("/readyz", async (ReadyProbe probe, HttpContext http) =>
+{
+    var result = await probe.ProbeAsync(http.RequestAborted);
+    return result.Ready
+        ? Results.Json(new { status = "ready" })
+        : Results.Json(new { status = "not_ready", reason = result.Reason }, statusCode: result.Status);
+});
+if (!bool.TryParse(builder.Configuration["METRICS_ENABLED"], out var metricsEnabled) || metricsEnabled)
+    app.MapGet("/metrics", (ProxyMetrics metrics) => Results.Text(metrics.Render(), "text/plain; version=0.0.4"));
+app.MapGet("/stats", (ReasoningCache cache, ProxyMetrics metrics) =>
+    Results.Json(new { cache = cache.GetStats(), prometheus = metrics.Render() }));
 var methods = new[] { "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS" };
 app.MapMethods("/{**path}", methods, (HttpContext context, ProxyService proxy) =>
     proxy.ForwardAsync(context));

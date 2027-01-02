@@ -3,6 +3,8 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Diagnostics;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace SharpCoreDeepseekProxy;
 
@@ -11,7 +13,7 @@ public sealed class ProxyService
     public const string HttpClientName = "DeepSeek";
     private const int MaxRequestBytes = 16 * 1024 * 1024;
     private const int MaxResponseCaptureBytes = 16 * 1024 * 1024;
-    private static readonly Uri UpstreamBase = new("https://api.deepseek.com");
+    private readonly Uri _upstreamBase;
     private static readonly HashSet<string> HopHeaders = new(StringComparer.OrdinalIgnoreCase)
     {
         "Connection", "Content-Length", "Host", "Keep-Alive", "Proxy-Authenticate",
@@ -22,21 +24,40 @@ public sealed class ProxyService
     private readonly ReasoningCache _cache;
     private readonly IConfiguration _configuration;
     private readonly ILogger<ProxyService> _logger;
+    private readonly ProtocolNormalizer _normalizer;
+    private readonly ModelMapper _modelMapper;
+    private readonly ProxyMetrics _metrics;
+    private readonly CircuitBreaker _circuitBreaker;
+    private readonly int _timeoutSeconds;
 
     public ProxyService(
         IHttpClientFactory httpClientFactory,
         ReasoningCache cache,
         IConfiguration configuration,
-        ILogger<ProxyService> logger)
+        ILogger<ProxyService> logger,
+        ProtocolNormalizer? normalizer = null,
+        ModelMapper? modelMapper = null,
+        ProxyMetrics? metrics = null,
+        CircuitBreaker? circuitBreaker = null)
     {
         _httpClientFactory = httpClientFactory;
         _cache = cache;
         _configuration = configuration;
         _logger = logger;
+        _normalizer = normalizer ?? new ProtocolNormalizer(configuration);
+        _modelMapper = modelMapper ?? new ModelMapper(configuration, NullLogger<ModelMapper>.Instance);
+        _metrics = metrics ?? new ProxyMetrics();
+        _circuitBreaker = circuitBreaker ?? new CircuitBreaker(configuration);
+        var baseUrl = configuration["DEEPSEEK_BASE_URL"];
+        _upstreamBase = new Uri(string.IsNullOrWhiteSpace(baseUrl) ? "https://api.deepseek.com/" : baseUrl.TrimEnd('/') + "/");
+        _timeoutSeconds = int.TryParse(configuration["UPSTREAM_TIMEOUT_SECONDS"], out var seconds) && seconds > 0
+            ? seconds : 120;
     }
 
     public async Task ForwardAsync(HttpContext context)
     {
+        var correlationId = context.Items["CorrelationId"]?.ToString() ?? Guid.NewGuid().ToString("N");
+        var stopwatch = Stopwatch.StartNew();
         var apiKey = _configuration["DEEPSEEK_API_KEY"];
         if (string.IsNullOrWhiteSpace(apiKey))
         {
@@ -74,22 +95,27 @@ public sealed class ProxyService
             }
 
             sessionId = SessionIdentity.Resolve(conversationHeader, json);
+            _normalizer.Normalize(json, anthropic);
+            if (json is JsonObject normalized && normalized["model"] is JsonValue modelValue &&
+                modelValue.TryGetValue<string>(out var model))
+                normalized["model"] = _modelMapper.Map(model, correlationId);
             var protocol = anthropic ? ReasoningProtocol.Anthropic : ReasoningProtocol.OpenAI;
             var restoration = _cache.Restore(json, sessionId, protocol);
+            _metrics.RecordCache(restoration.Restored > 0);
             if (restoration.CacheMisses > 0)
             {
                 _logger.LogWarning(
-                    "Reasoning cache missed {Count} assistant message(s) in session {Session} for a request with tools; leaving them unchanged so DeepSeek can attempt recovery.",
-                    restoration.CacheMisses, ShortSession(sessionId));
+                    "REASONING_MISSING Reasoning cache missed {Count} assistant message(s) in session {Session}; correlationId={CorrelationId}; leaving them unchanged.",
+                    restoration.CacheMisses, ShortSession(sessionId), correlationId);
+                _metrics.RecordError("REASONING_MISSING");
             }
-            if (restoration.Restored > 0)
-                body = Encoding.UTF8.GetBytes(json?.ToJsonString() ?? "null");
+            body = Encoding.UTF8.GetBytes(json?.ToJsonString() ?? "null");
         }
 
         var escapedPath = context.Request.Path.ToUriComponent();
         if (string.IsNullOrEmpty(escapedPath)) escapedPath = "/";
         escapedPath = "/" + escapedPath.TrimStart('/');
-        var target = new Uri(UpstreamBase,
+        var target = new Uri(_upstreamBase,
             escapedPath + context.Request.QueryString.ToString());
         using var outgoing = new HttpRequestMessage(new HttpMethod(context.Request.Method), target);
         if (context.Request.Method is not "GET" and not "HEAD")
@@ -102,17 +128,45 @@ public sealed class ProxyService
         else outgoing.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
 
         using var client = _httpClientFactory.CreateClient(HttpClientName);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted);
+        timeout.CancelAfter(TimeSpan.FromSeconds(_timeoutSeconds));
+        HttpResponseMessage? upstream = null;
+        SseSanitizer? sanitizer = null;
+        var streamTruncated = false;
         try
         {
-            using var upstream = await client.SendAsync(outgoing,
-                HttpCompletionOption.ResponseHeadersRead, context.RequestAborted);
+            if (_circuitBreaker.IsOpen)
+            {
+                _metrics.RecordError("UPSTREAM_CIRCUIT_OPEN");
+                await WriteError(context, StatusCodes.Status503ServiceUnavailable,
+                    "The upstream circuit breaker is open.");
+                return;
+            }
+
+            upstream = await SendWithOptionalRetryAsync(client, outgoing, timeout.Token);
+            if ((int)upstream.StatusCode >= 500 || upstream.StatusCode == HttpStatusCode.TooManyRequests)
+                _circuitBreaker.RecordFailure();
+            else
+                _circuitBreaker.RecordSuccess();
+
+            var upstreamRequestId = upstream.Headers.TryGetValues("x-request-id", out var requestIds)
+                ? requestIds.FirstOrDefault()
+                : upstream.Headers.TryGetValues("request-id", out requestIds) ? requestIds.FirstOrDefault() : null;
+            context.Response.Headers["X-Upstream-Request-ID"] = upstreamRequestId ?? "";
+            if (upstream.StatusCode == HttpStatusCode.Forbidden)
+            {
+                _logger.LogWarning("UPSTREAM_403 Copilot/upstream authorization failed correlationId={CorrelationId} upstreamRequestId={UpstreamRequestId}",
+                    correlationId, upstreamRequestId);
+                _metrics.RecordError("UPSTREAM_403");
+            }
             context.Response.StatusCode = (int)upstream.StatusCode;
             CopyResponseHeaders(upstream, context.Response);
-            await using var stream = await upstream.Content.ReadAsStreamAsync(context.RequestAborted);
+            await using var stream = await upstream.Content.ReadAsStreamAsync(timeout.Token);
 
             var eventStream = upstream.Content.Headers.ContentType?.MediaType?
                 .Equals("text/event-stream", StringComparison.OrdinalIgnoreCase) == true;
             var collector = eventStream ? new SseCollector(_cache, sessionId) : null;
+            sanitizer = eventStream ? new SseSanitizer() : null;
             var captureJson = !eventStream &&
                 upstream.Content.Headers.ContentType?.MediaType?
                     .Equals("application/json", StringComparison.OrdinalIgnoreCase) == true;
@@ -120,7 +174,7 @@ public sealed class ProxyService
             var capturedBytes = 0;
             var buffer = new byte[81920];
             int read;
-            while ((read = await stream.ReadAsync(buffer, context.RequestAborted)) > 0)
+            while ((read = await stream.ReadAsync(buffer, timeout.Token)) > 0)
             {
                 collector?.Push(buffer.AsSpan(0, read));
                 if (captureJson)
@@ -135,12 +189,22 @@ public sealed class ProxyService
                         _logger.LogWarning("DeepSeek response exceeded the cache-capture limit; reasoning was not cached.");
                     }
                 }
-                await context.Response.Body.WriteAsync(buffer.AsMemory(0, read),
-                    context.RequestAborted);
+                var normalized = sanitizer?.Push(buffer.AsSpan(0, read));
+                if (normalized is { Length: > 0 })
+                    await context.Response.Body.WriteAsync(Encoding.UTF8.GetBytes(normalized),
+                        timeout.Token);
+                else if (sanitizer is null)
+                    await context.Response.Body.WriteAsync(buffer.AsMemory(0, read), timeout.Token);
                 await context.Response.Body.FlushAsync(context.RequestAborted);
             }
 
             collector?.Complete();
+            if (sanitizer is not null)
+            {
+                var terminal = sanitizer.Complete(upstreamTruncated: false);
+                if (terminal.Length > 0)
+                    await context.Response.Body.WriteAsync(Encoding.UTF8.GetBytes(terminal), timeout.Token);
+            }
             if (captureJson && capture.Length > 0)
             {
                 try { _cache.CaptureResponse(JsonNode.Parse(capture.ToArray()), sessionId); }
@@ -152,21 +216,41 @@ public sealed class ProxyService
         }
         catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested)
         {
-            _logger.LogDebug("Client disconnected while waiting for the DeepSeek API.");
+            _logger.LogDebug("CLIENT_DISCONNECTED correlationId={CorrelationId} upstreamRequestId={UpstreamRequestId}",
+                correlationId, upstream?.Headers.TryGetValues("x-request-id", out var ids) == true ? ids.FirstOrDefault() : null);
         }
         catch (OperationCanceledException exception)
         {
-            _logger.LogError(exception, "Timed out connecting to the DeepSeek API.");
+            streamTruncated = true;
+            _metrics.RecordError("UPSTREAM_TIMEOUT");
+            _logger.LogError(exception, "UPSTREAM_TIMEOUT Hard request timeout correlationId={CorrelationId}", correlationId);
             if (!context.Response.HasStarted)
                 await WriteError(context, StatusCodes.Status504GatewayTimeout,
                     "Timed out connecting to the DeepSeek API.");
         }
         catch (HttpRequestException exception)
         {
-            _logger.LogError(exception, "Could not reach the DeepSeek API.");
+            streamTruncated = context.Response.HasStarted;
+            _metrics.RecordError("UPSTREAM_UNREACHABLE");
+            _logger.LogError(exception, "UPSTREAM_UNREACHABLE Could not reach the DeepSeek API correlationId={CorrelationId}", correlationId);
             if (!context.Response.HasStarted)
                 await WriteError(context, StatusCodes.Status502BadGateway,
                     "Could not reach the DeepSeek API.");
+        }
+        finally
+        {
+            if (streamTruncated && sanitizer is not null)
+            {
+                var terminal = sanitizer.Complete(upstreamTruncated: true);
+                if (terminal.Length > 0)
+                    await context.Response.Body.WriteAsync(Encoding.UTF8.GetBytes(terminal));
+                await context.Response.Body.FlushAsync();
+                _metrics.RecordStreamTruncated();
+                _metrics.RecordError("STREAM_TRUNCATED");
+                _logger.LogWarning("STREAM_TRUNCATED Emitted clean terminal SSE events correlationId={CorrelationId}", correlationId);
+            }
+            _metrics.RecordRequest(context.Response.StatusCode == 0 ? 200 : context.Response.StatusCode, stopwatch.Elapsed);
+            upstream?.Dispose();
         }
     }
 
@@ -175,6 +259,28 @@ public sealed class ProxyService
 
     private static string ShortSession(string sessionId) =>
         sessionId.Length <= 8 ? sessionId : sessionId[..8];
+
+    private static async Task<HttpResponseMessage> SendWithOptionalRetryAsync(
+        HttpClient client, HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            var response = await client.SendAsync(request,
+                HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            if (attempt == 2 ||
+                !request.Method.Method.Equals("GET", StringComparison.OrdinalIgnoreCase) &&
+                !request.Method.Method.Equals("HEAD", StringComparison.OrdinalIgnoreCase))
+                return response;
+            if (response.StatusCode is not HttpStatusCode.TooManyRequests &&
+                (int)response.StatusCode < 500)
+                return response;
+
+            response.Dispose();
+            var retryAfter = 200 * (1 << attempt);
+            await Task.Delay(retryAfter, cancellationToken);
+        }
+        throw new InvalidOperationException("Retry loop exited unexpectedly.");
+    }
 
     private static async Task<byte[]> ReadBody(HttpRequest request, CancellationToken token)
     {

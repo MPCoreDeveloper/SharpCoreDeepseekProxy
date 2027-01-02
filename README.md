@@ -35,10 +35,18 @@ URL.
   dependencies, suitable for the Alpine container image.
 - `IHttpClientFactory`-managed HTTP client and a small `/stats` endpoint for
   cache visibility.
+- Production endpoints: `/healthz`, `/readyz`, `/metrics`, and structured
+  correlation/upstream logging.
 
 ## Quick start
 
 ### Docker image
+
+The image is published to Docker Hub and GHCR:
+
+```powershell
+docker pull possethsoftware/sharpcoredeepseekproxy:latest
+```
 
 Pull and run the published image:
 
@@ -122,6 +130,14 @@ conversation state in one session.
 | `REASONING_DB_PASSWORD` | derived from `DEEPSEEK_API_KEY` | Explicit encryption password for the database. |
 | `REASONING_MAX_MIB` | `64` | Logical budget in MiB for cached reasoning JSON. |
 | `REASONING_SESSION_TTL_HOURS` | `168` | Idle conversation retention in hours (default 7 days). |
+| `DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | Base URL for the DeepSeek Anthropic/OpenAI-compatible API. |
+| `REASONING_CACHE_TTL` | `168h` | Alias for cache idle TTL; accepts hours or a .NET duration. |
+| `REASONING_CACHE_MAX_ITEMS` | `10000` | Requested reasoning entry capacity; the SharpCoreDB byte budget remains authoritative. |
+| `MODEL_MAP_JSON` | `{}` | JSON map of Copilot model names to DeepSeek model names. |
+| `UPSTREAM_TIMEOUT_SECONDS` | `120` | Hard upstream request/stream timeout. |
+| `MAX_TOKENS_CEILING` | `8192` | Maximum `max_tokens`/`max_completion_tokens` forwarded upstream. |
+| `LOG_LEVEL` | `Information` | ASP.NET log level. |
+| `METRICS_ENABLED` | `true` | Enables the `/metrics` Prometheus endpoint. |
 
 ### Database key
 
