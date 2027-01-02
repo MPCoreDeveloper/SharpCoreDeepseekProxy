@@ -28,6 +28,7 @@ public sealed class ProxyService
     private readonly ModelMapper _modelMapper;
     private readonly ProxyMetrics _metrics;
     private readonly CircuitBreaker _circuitBreaker;
+    private readonly ReasoningFallbackMode _fallbackMode;
     private readonly int _timeoutSeconds;
 
     public ProxyService(
@@ -48,6 +49,7 @@ public sealed class ProxyService
         _modelMapper = modelMapper ?? new ModelMapper(configuration, NullLogger<ModelMapper>.Instance);
         _metrics = metrics ?? new ProxyMetrics();
         _circuitBreaker = circuitBreaker ?? new CircuitBreaker(configuration);
+        _fallbackMode = ReasoningBackfill.ParseFallbackMode(configuration["REASONING_FALLBACK_MODE"]);
         var baseUrl = configuration["DEEPSEEK_BASE_URL"];
         _upstreamBase = new Uri(string.IsNullOrWhiteSpace(baseUrl) ? "https://api.deepseek.com/" : baseUrl.TrimEnd('/') + "/");
         _timeoutSeconds = int.TryParse(configuration["UPSTREAM_TIMEOUT_SECONDS"], out var seconds) && seconds > 0
@@ -96,18 +98,70 @@ public sealed class ProxyService
 
             sessionId = SessionIdentity.Resolve(conversationHeader, json);
             _normalizer.Normalize(json, anthropic);
-            if (json is JsonObject normalized && normalized["model"] is JsonValue modelValue &&
-                modelValue.TryGetValue<string>(out var model))
-                normalized["model"] = _modelMapper.Map(model, correlationId);
-            var protocol = anthropic ? ReasoningProtocol.Anthropic : ReasoningProtocol.OpenAI;
-            var restoration = _cache.Restore(json, sessionId, protocol);
-            _metrics.RecordCache(restoration.Restored > 0);
-            if (restoration.CacheMisses > 0)
+            if (json is JsonObject normalized)
             {
-                _logger.LogWarning(
-                    "REASONING_MISSING Reasoning cache missed {Count} assistant message(s) in session {Session}; correlationId={CorrelationId}; leaving them unchanged.",
-                    restoration.CacheMisses, ShortSession(sessionId), correlationId);
-                _metrics.RecordError("REASONING_MISSING");
+                string? model = null;
+                if (normalized["model"] is JsonValue modelValue &&
+                    modelValue.TryGetValue<string>(out var requestedModel))
+                {
+                    model = _modelMapper.Map(requestedModel, correlationId);
+                    normalized["model"] = model;
+                }
+
+                var protocol = anthropic ? ReasoningProtocol.Anthropic : ReasoningProtocol.OpenAI;
+                var detected = ReasoningBackfill.DetectMissing(normalized, anthropic, model);
+                foreach (var turn in detected)
+                {
+                    _logger.LogWarning(
+                        "REASONING_MISSING_DETECTED Assistant message index={MessageIndex} is missing reasoning in thinking mode (hasToolUse={HasToolUse}, fingerprint={Fingerprint}, session={Session}); correlationId={CorrelationId}",
+                        turn.Index, turn.HasToolUse, turn.Fingerprint, ShortSession(sessionId), correlationId);
+                    _metrics.RecordError("REASONING_MISSING_DETECTED");
+                }
+
+                var restoration = _cache.Restore(normalized, sessionId, protocol, correlationId);
+                _metrics.RecordCache(restoration.Restored > 0);
+                _metrics.RecordReasoningCache(restoration.Restored, restoration.CacheMisses);
+                if (restoration.CacheMisses > 0)
+                {
+                    _logger.LogWarning(
+                        "REASONING_MISSING Reasoning cache missed {Count} assistant message(s) in session {Session}; correlationId={CorrelationId}; fallbackMode={FallbackMode}.",
+                        restoration.CacheMisses, ShortSession(sessionId), correlationId, _fallbackMode);
+                    _metrics.RecordError("REASONING_MISSING");
+                }
+
+                if (detected.Count > 0)
+                {
+                    var outcome = ReasoningBackfill.ApplyFallback(normalized, anthropic, detected, _fallbackMode);
+                    foreach (var turn in outcome.Injected)
+                    {
+                        _metrics.RecordPlaceholderInjected();
+                        _logger.LogWarning(
+                            "REASONING_PLACEHOLDER_INJECTED Injected placeholder thinking for assistant message index={MessageIndex} fingerprint={Fingerprint} session={Session}; correlationId={CorrelationId}",
+                            turn.Index, turn.Fingerprint, ShortSession(sessionId), correlationId);
+                    }
+                    foreach (var turn in outcome.Stripped)
+                    {
+                        _logger.LogWarning(
+                            "REASONING_MESSAGE_STRIPPED Removed assistant message index={MessageIndex} fingerprint={Fingerprint} session={Session}; correlationId={CorrelationId}",
+                            turn.Index, turn.Fingerprint, ShortSession(sessionId), correlationId);
+                    }
+                    foreach (var turn in outcome.StripSkippedByToolResults)
+                    {
+                        _logger.LogWarning(
+                            "REASONING_STRIP_SKIPPED Assistant message index={MessageIndex} has dependent tool results; injected a placeholder instead. fingerprint={Fingerprint} session={Session}; correlationId={CorrelationId}",
+                            turn.Index, turn.Fingerprint, ShortSession(sessionId), correlationId);
+                    }
+                    if (outcome.Failed)
+                    {
+                        _metrics.RecordError("REASONING_FALLBACK_FAILED");
+                        _logger.LogError(
+                            "REASONING_FALLBACK_FAILED {Error} correlationId={CorrelationId}",
+                            outcome.Error, correlationId);
+                        await WriteError(context, StatusCodes.Status422UnprocessableEntity,
+                            outcome.Error ?? "Reasoning fallback failed.");
+                        return;
+                    }
+                }
             }
             body = Encoding.UTF8.GetBytes(json?.ToJsonString() ?? "null");
         }

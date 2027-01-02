@@ -22,17 +22,20 @@ if (!string.IsNullOrWhiteSpace(maxMiBText) &&
     (!long.TryParse(maxMiBText, NumberStyles.Integer, CultureInfo.InvariantCulture, out maxMiB) || maxMiB <= 0))
     throw new InvalidOperationException("REASONING_MAX_MIB must be a positive integer.");
 
-var ttlHours = 168d;
+var ttlHours = 24d;
 var ttlHoursText = builder.Configuration["REASONING_SESSION_TTL_HOURS"];
 if (string.IsNullOrWhiteSpace(ttlHoursText))
     ttlHoursText = builder.Configuration["REASONING_CACHE_TTL"];
 if (!string.IsNullOrWhiteSpace(ttlHoursText))
-{
-    if (TimeSpan.TryParse(ttlHoursText, CultureInfo.InvariantCulture, out var ttl) && ttl > TimeSpan.Zero)
-        ttlHours = ttl.TotalHours;
-    else if (!double.TryParse(ttlHoursText, NumberStyles.Float, CultureInfo.InvariantCulture, out ttlHours) || ttlHours <= 0)
-        throw new InvalidOperationException("REASONING_SESSION_TTL_HOURS or REASONING_CACHE_TTL must be a positive duration or hour count.");
-}
+    ttlHours = ParseTtlHours(ttlHoursText);
+
+var maxItems = 10_000;
+var maxItemsText = builder.Configuration["REASONING_CACHE_MAX_ITEMS"];
+if (!string.IsNullOrWhiteSpace(maxItemsText) &&
+    (!int.TryParse(maxItemsText, NumberStyles.Integer, CultureInfo.InvariantCulture, out maxItems) || maxItems <= 0))
+    throw new InvalidOperationException("REASONING_CACHE_MAX_ITEMS must be a positive integer.");
+
+ReasoningBackfill.ParseFallbackMode(builder.Configuration["REASONING_FALLBACK_MODE"]);
 
 var timeoutSeconds = 120;
 if (!string.IsNullOrWhiteSpace(builder.Configuration["UPSTREAM_TIMEOUT_SECONDS"]) &&
@@ -42,13 +45,15 @@ if (!string.IsNullOrWhiteSpace(builder.Configuration["UPSTREAM_TIMEOUT_SECONDS"]
 var baseUrl = builder.Configuration["DEEPSEEK_BASE_URL"];
 if (string.IsNullOrWhiteSpace(baseUrl)) baseUrl = "https://api.deepseek.com";
 
-builder.Services.AddSingleton(_ => new ReasoningCache(new ReasoningCacheOptions
+builder.Services.AddSingleton(sp => new ReasoningCache(new ReasoningCacheOptions
 {
     DatabasePath = databasePath,
     Password = databasePassword,
     MaxTotalBytes = maxMiB * 1024 * 1024,
+    MaxItems = maxItems,
     SessionTtl = TimeSpan.FromHours(ttlHours)
-}));
+}, sp.GetRequiredService<ILogger<ReasoningCache>>()));
+builder.Services.AddHostedService<ReasoningCacheSweeper>();
 
 builder.Services.AddHttpClient(ProxyService.HttpClientName, client =>
 {
@@ -98,3 +103,38 @@ var methods = new[] { "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"
 app.MapMethods("/{**path}", methods, (HttpContext context, ProxyService proxy) =>
     proxy.ForwardAsync(context));
 app.Run();
+
+static double ParseTtlHours(string text)
+{
+    var trimmed = text.Trim();
+
+    if (double.TryParse(trimmed, NumberStyles.Float, CultureInfo.InvariantCulture, out var hours) && hours > 0)
+        return hours;
+
+    var suffix = char.ToLowerInvariant(trimmed[^1]);
+    if (suffix is 'h' or 'd' or 'm' or 's')
+    {
+        if (!double.TryParse(trimmed[..^1], NumberStyles.Float, CultureInfo.InvariantCulture, out var amount) ||
+            amount <= 0)
+            throw InvalidTtl();
+        return suffix switch
+        {
+            'h' => amount,
+            'd' => amount * 24,
+            'm' => amount / 60,
+            's' => amount / 3600,
+            _ => throw InvalidTtl()
+        };
+    }
+
+    if (TimeSpan.TryParse(trimmed, CultureInfo.InvariantCulture, out var ttl))
+    {
+        if (ttl <= TimeSpan.Zero) throw InvalidTtl();
+        return ttl.TotalHours;
+    }
+
+    throw InvalidTtl();
+
+    static InvalidOperationException InvalidTtl() =>
+        new("REASONING_SESSION_TTL_HOURS or REASONING_CACHE_TTL must be a positive duration (for example 24h) or hour count.");
+}

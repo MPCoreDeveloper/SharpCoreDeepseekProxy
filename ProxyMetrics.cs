@@ -9,6 +9,9 @@ public sealed class ProxyMetrics
     private readonly Dictionary<string, long> _errors = new(StringComparer.Ordinal);
     private long _cacheHits;
     private long _cacheMisses;
+    private long _reasoningCacheHits;
+    private long _reasoningCacheMisses;
+    private long _reasoningPlaceholdersInjected;
     private long _totalLatencyTicks;
     private long _latencySamples;
     private long _truncatedStreams;
@@ -33,6 +36,14 @@ public sealed class ProxyMetrics
         else _cacheMisses++;
     });
 
+    public void RecordReasoningCache(int hits, int misses) => lockMethod(_gate, () =>
+    {
+        _reasoningCacheHits += hits;
+        _reasoningCacheMisses += misses;
+    });
+
+    public void RecordPlaceholderInjected() => lockMethod(_gate, () => _reasoningPlaceholdersInjected++);
+
     public void RecordStreamTruncated() => lockMethod(_gate, () => _truncatedStreams++);
 
     public string Render()
@@ -56,6 +67,15 @@ public sealed class ProxyMetrics
             builder.AppendLine("# HELP proxy_reasoning_cache_misses_total Reasoning cache misses.");
             builder.AppendLine("# TYPE proxy_reasoning_cache_misses_total counter");
             builder.AppendLine($"proxy_reasoning_cache_misses_total {_cacheMisses}");
+            builder.AppendLine("# HELP reasoning_cache_hits_total Reasoning cache hits per assistant turn.");
+            builder.AppendLine("# TYPE reasoning_cache_hits_total counter");
+            builder.AppendLine($"reasoning_cache_hits_total {_reasoningCacheHits}");
+            builder.AppendLine("# HELP reasoning_cache_misses_total Reasoning cache misses per assistant turn.");
+            builder.AppendLine("# TYPE reasoning_cache_misses_total counter");
+            builder.AppendLine($"reasoning_cache_misses_total {_reasoningCacheMisses}");
+            builder.AppendLine("# HELP reasoning_placeholders_injected_total Placeholder thinking blocks injected on cache miss.");
+            builder.AppendLine("# TYPE reasoning_placeholders_injected_total counter");
+            builder.AppendLine($"reasoning_placeholders_injected_total {_reasoningPlaceholdersInjected}");
             builder.AppendLine("# HELP proxy_upstream_latency_seconds_average Average upstream latency.");
             builder.AppendLine("# TYPE proxy_upstream_latency_seconds_average gauge");
             var average = _latencySamples == 0 ? 0 : (double)_totalLatencyTicks / _latencySamples / TimeSpan.TicksPerSecond;

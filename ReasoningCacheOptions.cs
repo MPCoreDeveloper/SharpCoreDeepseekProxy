@@ -14,7 +14,8 @@ public sealed record ReasoningCacheOptions
     public required string DatabasePath { get; init; }
     public required string Password { get; init; }
     public long MaxTotalBytes { get; init; } = 64 * 1024 * 1024;
-    public TimeSpan SessionTtl { get; init; } = TimeSpan.FromDays(7);
+    public int MaxItems { get; init; } = 10_000;
+    public TimeSpan SessionTtl { get; init; } = TimeSpan.FromHours(24);
     public TimeSpan TouchInterval { get; init; } = TimeSpan.FromSeconds(30);
     public TimeProvider TimeProvider { get; init; } = TimeProvider.System;
     public TimeSpan MaintenanceInterval { get; init; } = TimeSpan.FromMinutes(5);
@@ -33,6 +34,8 @@ public sealed record ReasoningCacheStats(
     int Sessions,
     long TotalBytes,
     long MaxBytes,
+    long Entries,
+    int MaxItems,
     long Restored,
     long CacheMisses,
     long EvictedSessions,
