@@ -42,10 +42,10 @@ URL.
 
 ### Docker image
 
-The image is published to Docker Hub and GHCR:
+The image is published to GitHub Container Registry:
 
 ```powershell
-docker pull possethsoftware/sharpcoredeepseekproxy:latest
+docker pull ghcr.io/mpcoredeveloper/sharpcoredeepseekproxy:latest
 ```
 
 Pull and run the published image:
